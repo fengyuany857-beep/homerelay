@@ -2,7 +2,7 @@
 
 HomeRelay 是为 Xunlei OneCloud WS1608（Amlogic S805 / ARMv7-A / 1 GB RAM）与 Linux x86_64 云主机设计的极简个人反向隧道 SOCKS5 代理。
 
-> **当前状态提示（候选最终修订）**：源码/测试修订 `29a4220`（HR-OPT-01/02/03 全部修复与回归测试）、打包修订见本发布提交（短哈希见发布包文件名 `HomeRelay-<hash>-opt.zip` 与 `state/PROGRESS.md`）。G1（81 项原生功能/安全/回归测试全绿）与 G2（双架构静态 musl 交叉编译制品与严格 ELF 校验）在本轮最终门禁中均通过（`scripts/build-and-verify.sh` 退出码 0）；`dist/` 已包含由本修订重新构建并验证的双架构静态二进制、配置样例、systemd unit、协议/测试文档与 `SHA256SUMS`。**G3（WS1608 实机 RSS/LED/48 小时浸泡）与 G4（真实住宅宽带出口）仍为 PENDING**，待实机与真实网络环境验证。`TEST-REPORT.md` 中的运行指标与基准数据来自 x86_64 musl 本机回环实测，**非 WS1608 实机数据**；ARM QEMU 冒烟因构建机缺少 `qemu-arm`/`qemu-arm-static` 已明确标记 `SKIPPED`。详见 `TEST-REPORT.md` 与随包提供的 `validation/BENCH-RESULTS.md`、`validation/FINAL-REPORT.md`。
+> **当前状态提示（候选最终修订）**：源码/测试修订 `29a4220`（HR-OPT-01/02/03 全部修复与回归测试）、打包修订见本发布提交（短哈希见发布包文件名 `HomeRelay-<hash>-opt.zip` 与 `state/PROGRESS.md`）。G1（81 项原生功能/安全/回归测试全绿）与 G2（双架构静态 musl 交叉编译制品与严格 ELF 校验）在本轮最终门禁中均通过（`scripts/build-and-verify.sh` 退出码 0）；`dist/` 已包含由本修订重新构建并验证的双架构静态二进制、配置样例、systemd unit、协议/测试文档与 `SHA256SUMS`。**G3（WS1608 实机 RSS/LED/48 小时浸泡）与 G4（真实住宅宽带出口）仍为 PENDING**，待实机与真实网络环境验证。`TEST-REPORT.md` 中的运行指标与基准数据来自 x86_64 musl 本机回环实测，**非 WS1608 实机数据**；ARM QEMU 冒烟因构建机缺少 `qemu-arm`/`qemu-arm-static` 已明确标记 `SKIPPED`。详见 `TEST-REPORT.md` 与随包提供的 `validation/BENCH-RESULTS.md`；发布验收最终报告见工作区 `state/FINAL-REPORT.md`。
 
 ## 1. `dist/` 交付清单
 
@@ -75,7 +75,7 @@ cargo build --profile release-fast --locked --target x86_64-unknown-linux-musl
 - `scripts/bench-ablation.py`：A/B/C/D 四档 3 轮 13 场景汇总，生成 `bench-summary.json`、`bench-raw-*.json` 与运行日志；
 - `scripts/bench-syscalls.py`：独立 `strace -f -c` 系统调用计数（其计时不用于吞吐/CPU 结论；本轮 156 样本基准未包含该项）。
 
-完整测量口径见冻结计划 `BENCH-PLAN.md`，数据与局限见随包 `validation/BENCH-RESULTS.md`（工作区 `state/BENCH-RESULTS.md`）。
+完整测量口径见工作区冻结计划 `state/BENCH-PLAN.md`，数据与局限见随包 `validation/BENCH-RESULTS.md`（工作区 `state/BENCH-RESULTS.md`）。
 
 ## 3. 生成随机 PSK 与文件权限
 

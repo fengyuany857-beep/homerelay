@@ -153,11 +153,11 @@ SKIPPED（仿真冒烟）：未找到 qemu-arm 或 qemu-arm-static；未执行 A
 ## 9. 最终发布包与不混合修订
 
 - 独立版本化发布包：`release/HomeRelay-<最终提交短哈希>-opt.zip`（不覆盖基线 `inputs/HomeRelay-cfbb71c.zip`；基线包保持只读）。
-- 包内容：候选最终源码（含 `src/`、`tests/`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`.cargo/config.toml`）、可复现脚本（含 `build-and-verify.sh`、`validate-elf.py`、`measure-profiles.*`、HR-OPT-04 基准脚本）、`dist/` 配置样例、systemd unit、文档、双已验证二进制、`dist/SHA256SUMS` 与包级 `SHA256SUMS.release`；另含基准/最终报告的 validation 文档。
+- 包内容：候选最终源码（含 `src/`、`tests/`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`.cargo/config.toml`）、可复现脚本（含 `build-and-verify.sh`、`validate-elf.py`、`measure-profiles.*`、HR-OPT-04 基准脚本）、`dist/` 配置样例、systemd unit、文档、双已验证二进制、`dist/SHA256SUMS` 与包级 `SHA256SUMS.release`；另含基准结果的 `validation/BENCH-RESULTS.md`；最终验收报告位于工作区 `state/FINAL-REPORT.md`。
 - 发布包 zip 自身 SHA256 与大小记录在 `state/FINAL-REPORT.md` 与 `state/PROGRESS.md`（zip 不可能包含自身哈希）。
 
 ## 10. 未决项与解除条件
 
-1. **G3（PENDING）**：将 `dist/homerelay-linux-armv7-musl`、`client.toml`、`homerelay-client.service` 部署至真实 WS1608，核对 `/sys/class/leds` 路径/权限，按 README 第 10 节执行 48 小时可靠性浸泡，实测 `VmRSS <= 15,000,000` 字节、LED 与断线重连行为，并做 1 月实机基准（见 `validation/FINAL-REPORT.md` 的 WS1608 基准与 soak 计划）。
+1. **G3（PENDING）**：将 `dist/homerelay-linux-armv7-musl`、`client.toml`、`homerelay-client.service` 部署至真实 WS1608，核对 `/sys/class/leds` 路径/权限，按 README 第 10 节执行 48 小时可靠性浸泡，实测 `VmRSS <= 15,000,000` 字节、LED 与断线重连行为，并做 1 月实机基准（见工作区 `state/FINAL-REPORT.md` 的 WS1608 基准与 soak 计划）。
 2. **G4（PENDING）**：在真实云服务器与住宅宽带分别采集云直连、家庭直连、云经 HomeRelay（`curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me`）三组出口证据。
 3. 本基准未收集独立 strace 系统调用计数；如需要，后续可单独运行 `scripts/bench-syscalls.py`（不用于吞吐/CPU 结论）。
