@@ -122,6 +122,9 @@ fn client_cfg(
         led_enabled: false,
         led_root: "/nonexistent/leds".into(),
         allow_private_cidrs: vec![format!("{allow_echo_ip}/32")],
+        allow_domains: vec![],
+        max_new_connections_per_minute: 0,
+        max_bytes_per_second: 0,
         status_listen: None,
         log_level: "warn".into(),
     }

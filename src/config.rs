@@ -23,6 +23,9 @@ pub const DEFAULT_DNS_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MAX_UNAUTH_CONNS: usize = 8;
 pub const DEFAULT_LED_ROOT: &str = "/sys/class/leds";
+/// 限速配置的显式上限，拒绝明显异常/溢出的值（0 始终表示禁用）。
+pub const MAX_NEW_CONNECTIONS_PER_MINUTE_LIMIT: u64 = 1_000_000_000;
+pub const MAX_BYTES_PER_SECOND_LIMIT: u64 = 1_000_000_000_000;
 
 #[derive(Debug, Clone)]
 pub enum ConfigError {
@@ -121,6 +124,15 @@ pub struct ClientConfig {
     /// 默认关闭；仅在显式配置窄范围 CIDR 时允许访问对应私网目标（例如本地隔离测试）。
     #[serde(default)]
     pub allow_private_cidrs: Vec<String>,
+    /// 目标域名白名单；空数组 = 不启用（保持既有行为）。
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+    /// 新业务连接速率上限（每分钟，0 = 不限）。
+    #[serde(default)]
+    pub max_new_connections_per_minute: u64,
+    /// 双向合计字节速率上限（每秒，0 = 不限）。
+    #[serde(default)]
+    pub max_bytes_per_second: u64,
     #[serde(default)]
     pub status_listen: Option<SocketAddr>,
     #[serde(default = "default_log_level")]
@@ -308,6 +320,17 @@ impl ClientConfig {
         if self.max_dns_jobs == 0 || self.max_dns_jobs > 64 {
             return Err(ConfigError::Invalid("max_dns_jobs 须在 1..=64".into()));
         }
+        crate::policy::DomainAllowlist::parse(&self.allow_domains).map_err(ConfigError::Invalid)?;
+        if self.max_new_connections_per_minute > MAX_NEW_CONNECTIONS_PER_MINUTE_LIMIT {
+            return Err(ConfigError::Invalid(format!(
+                "max_new_connections_per_minute 超出允许上限 {MAX_NEW_CONNECTIONS_PER_MINUTE_LIMIT}"
+            )));
+        }
+        if self.max_bytes_per_second > MAX_BYTES_PER_SECOND_LIMIT {
+            return Err(ConfigError::Invalid(format!(
+                "max_bytes_per_second 超出允许上限 {MAX_BYTES_PER_SECOND_LIMIT}"
+            )));
+        }
         validate_common(
             self.worker_threads,
             self.max_business_streams,
@@ -445,5 +468,70 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_client(extra: &str) -> Result<ClientConfig, String> {
+        let raw = format!("server_addr = \"127.0.0.1:7000\"\npsk_file = \"/dev/null\"\n{extra}");
+        let cfg: ClientConfig = toml::from_str(&raw).map_err(|e| e.to_string())?;
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn client_egress_defaults_are_backward_compatible() {
+        let cfg = parse_client("").unwrap();
+        assert!(cfg.allow_domains.is_empty());
+        assert_eq!(cfg.max_new_connections_per_minute, 0);
+        assert_eq!(cfg.max_bytes_per_second, 0);
+    }
+
+    #[test]
+    fn client_egress_valid_values_parse() {
+        let cfg = parse_client(
+            "allow_domains = [\"example.com\", \"Sub.Example.org.\"]\nmax_new_connections_per_minute = 60\nmax_bytes_per_second = 1048576\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.allow_domains.len(), 2);
+        assert_eq!(cfg.max_new_connections_per_minute, 60);
+        assert_eq!(cfg.max_bytes_per_second, 1048576);
+    }
+
+    #[test]
+    fn client_invalid_allow_domains_rejected() {
+        for bad in [
+            "\"\"",
+            "\"*.example.com\"",
+            "\"exa mple.com\"",
+            "\"bad_host.com\"",
+            "\"http://example.com\"",
+        ] {
+            let res = parse_client(&format!("allow_domains = [{bad}]\n"));
+            assert!(res.is_err(), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn client_invalid_rate_limits_rejected() {
+        assert!(parse_client("max_new_connections_per_minute = -1\n").is_err());
+        assert!(parse_client("max_bytes_per_second = -5\n").is_err());
+        assert!(
+            parse_client("max_new_connections_per_minute = 999999999999999999999999\n").is_err()
+        );
+        assert!(parse_client("max_bytes_per_second = 999999999999999999999999\n").is_err());
+        assert!(parse_client(&format!(
+            "max_new_connections_per_minute = {}\n",
+            MAX_NEW_CONNECTIONS_PER_MINUTE_LIMIT + 1
+        ))
+        .is_err());
+        assert!(parse_client(&format!(
+            "max_bytes_per_second = {}\n",
+            MAX_BYTES_PER_SECOND_LIMIT + 1
+        ))
+        .is_err());
     }
 }

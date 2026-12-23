@@ -182,6 +182,10 @@ impl Metrics {
         self.rejected_streams.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn rejected_streams(&self) -> u64 {
+        self.rejected_streams.load(Ordering::Relaxed)
+    }
+
     pub fn add_bytes_up(&self, n: u64) {
         self.bytes_up.fetch_add(n, Ordering::Relaxed);
     }

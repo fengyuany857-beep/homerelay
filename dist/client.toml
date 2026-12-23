@@ -28,6 +28,23 @@ led_root = "/sys/class/leds"
 # 仅在受控测试场景显式放行极窄 CIDR，生产环境保持为空列表：
 allow_private_cidrs = []
 
+# ===== 出口防污染（三项默认均为关闭，保持既有行为）=====
+# 目标域名白名单（空数组 = 不启用；非空时只允许匹配的域名出站）。
+# 语义：example.com 匹配 example.com 与任意子域 *.example.com，不匹配
+# evil-example.com 或 example.com.evil.com；大小写不敏感，目标尾随点会规范化。
+# 白名单启用后，IPv4/IPv6 字面量目标（含 IP 直连）一律拒绝。
+allow_domains = []
+# 推荐示例（启用时取消注释并按需替换）：
+# allow_domains = ["example.com", "github.com"]
+
+# 新业务连接速率上限（令牌桶，每分钟令牌数；0 = 不限；超限直接返回 SOCKS5 失败应答）。
+max_new_connections_per_minute = 0
+# 推荐值：60（每分钟最多 60 个新业务连接）
+
+# 双向合计字节速率上限（令牌桶，每秒字节数；0 = 不限；在 relay 拷贝路径节流）。
+max_bytes_per_second = 0
+# 推荐值：1048576（双向合计约 1 MiB/s）
+
 # 可选只读状态端点（默认禁用；如启用必须为回环地址）
 # status_listen = "127.0.0.1:17081"
 

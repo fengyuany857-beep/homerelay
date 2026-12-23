@@ -6,6 +6,7 @@ pub mod led;
 pub mod metrics;
 pub mod policy;
 pub mod protocol;
+pub mod ratelimit;
 pub mod relay;
 pub mod session;
 pub mod socks5;

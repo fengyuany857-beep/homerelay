@@ -28,7 +28,8 @@ use crate::protocol::{
     OpenTarget, MSG_CTRL_PING, MSG_CTRL_PONG, MSG_STREAM_KIND_CONTROL, MSG_STREAM_KIND_PROXY,
     YAMUX_SPLIT_SEND_SIZE,
 };
-use crate::relay::relay_bidirectional;
+use crate::ratelimit::TokenBucket;
+use crate::relay::{relay_bidirectional, relay_bidirectional_limited};
 use crate::socks5::{
     encode_open_reply, negotiate_connect, read_open_reply, rep_for_policy_error, send_reply,
     REP_GENERAL_FAILURE, REP_HOST_UNREACHABLE, REP_SUCCEEDED,
@@ -90,6 +91,9 @@ struct ControlSignal {
 struct ClientStreamCtx {
     policy: Arc<OutboundPolicy>,
     stream_sem: Arc<Semaphore>,
+    connect_limiter: Option<Arc<TokenBucket>>,
+    byte_limiter: Option<Arc<TokenBucket>>,
+    reject_log: Arc<RateLimitedLogger>,
     metrics: Arc<Metrics>,
     led: Arc<LedController>,
     buf_size: usize,
@@ -745,9 +749,24 @@ pub async fn run_client(
             cfg.connect_timeout(),
             cfg.max_dns_jobs,
         )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+        .with_allow_domains(&cfg.allow_domains)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
     );
     let stream_sem = Arc::new(Semaphore::new(cfg.max_business_streams));
+    let connect_limiter = (cfg.max_new_connections_per_minute > 0).then(|| {
+        Arc::new(TokenBucket::for_connections_per_minute(
+            cfg.max_new_connections_per_minute,
+            TokioInstant::now(),
+        ))
+    });
+    let byte_limiter = (cfg.max_bytes_per_second > 0).then(|| {
+        Arc::new(TokenBucket::for_bytes_per_second(
+            cfg.max_bytes_per_second,
+            TokioInstant::now(),
+        ))
+    });
+    let reject_log = Arc::new(RateLimitedLogger::new());
     let mut backoff = Backoff::new();
     let mut gen_seq: u64 = 0;
     let header_timeout = cfg.stream_header_timeout();
@@ -833,6 +852,9 @@ pub async fn run_client(
         let ctx = ClientStreamCtx {
             policy: policy.clone(),
             stream_sem: stream_sem.clone(),
+            connect_limiter: connect_limiter.clone(),
+            byte_limiter: byte_limiter.clone(),
+            reject_log: reject_log.clone(),
             metrics: metrics.clone(),
             led: led.clone(),
             buf_size: cfg.relay_buffer_bytes,
@@ -1070,6 +1092,24 @@ async fn handle_client_inbound_stream(
             };
             let _permit = permit;
 
+            if let Some(ref limiter) = ctx.connect_limiter {
+                if limiter.try_take_now(1).is_err() {
+                    ctx.metrics.inc_rejected_streams();
+                    ctx.reject_log.warn_limited(
+                        "新业务连接速率超过 max_new_connections_per_minute 限制，已拒绝",
+                    );
+                    let _ = send_client_open_reply(
+                        &mut stream,
+                        REP_GENERAL_FAILURE,
+                        None,
+                        ctx.header_timeout,
+                        &mut cancel_rx,
+                    )
+                    .await;
+                    return;
+                }
+            }
+
             // 业务流初始头（LEN + ATYP/ADDR/PORT）必须在有界期限内完整到达，
             // 超时立即关闭该 yamux 流并释放准入名额。
             let read_open = tokio::select! {
@@ -1122,6 +1162,22 @@ async fn handle_client_inbound_stream(
                 }
             };
 
+            if let Err(e) = ctx.policy.check_target_allowed(&target) {
+                ctx.metrics.inc_rejected_streams();
+                ctx.reject_log
+                    .warn_limited(&format!("出口域名白名单拒绝目标: {e}"));
+                let rep = rep_for_policy_error(&e);
+                let _ = send_client_open_reply(
+                    &mut stream,
+                    rep,
+                    None,
+                    ctx.header_timeout,
+                    &mut cancel_rx,
+                )
+                .await;
+                return;
+            }
+
             let (remote, bound) = match tokio::select! {
                 biased;
                 _ = wait_flag_set(&mut cancel_rx) => return,
@@ -1159,12 +1215,13 @@ async fn handle_client_inbound_stream(
             tokio::select! {
                 biased;
                 _ = wait_flag_set(&mut cancel_rx) => {}
-                _ = relay_bidirectional(
+                _ = relay_bidirectional_limited(
                     stream,
                     remote,
                     ctx.buf_size,
                     ctx.metrics.clone(),
                     Some(ctx.led),
+                    ctx.byte_limiter.clone(),
                 ) => {}
             }
         }

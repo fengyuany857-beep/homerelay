@@ -15,13 +15,14 @@
 - WS1608 运维包：独立救援反向 SSH、自愈巡检、安全更新自动回滚（见 ws1608/）
 - 有界资源：定长接收缓冲、背压、取消安全的字节计数，客户端 RSS 目标 15 MB
 - LED 活动指示（WS1608）：低速率流量也亮绿灯，空闲自动熄灭
+- 出口防污染：家庭端目标域名白名单、连接/字节令牌桶限速、DNSBL 信誉自查脚本
 
 ## 仓库结构
 
 | 路径 | 说明 |
 | --- | --- |
 | `src/` | 源码（协议、加密、relay、SOCKS5、策略、心跳、LED） |
-| `tests/` | 集成与回归测试（81 项） |
+| `tests/` | 集成与回归测试（97 项） |
 | `scripts/` | 构建验证与基准脚本 |
 | `dist/` | 双架构预构建二进制、配置样例、systemd unit、协议与测试报告 |
 | `ws1608/` | WS1608 整机运维：模块化部署、独立救援 SSH、自愈巡检、安全更新回滚 |
@@ -36,6 +37,40 @@ bash scripts/build-and-verify.sh
 ```
 
 脚本依次执行格式检查、clippy、musl 全量测试、双目标 release 构建、依赖审计与 ELF 严格校验，任一步失败即非零退出。
+
+## 出口防护
+
+家庭端（client）可通过 `dist/client.toml` 的三项配置降低住宅 IP 被借道流量污染信誉的风险。三项默认均为关闭，升级后既有行为不变。
+
+### 域名白名单：`allow_domains = []`
+
+- 空数组（默认）= 不启用白名单，保持既有出站策略。
+- 非空 = 只允许匹配的目标域名出站；在家庭端 DNS 解析之前按目标域名判定，白名单外目标返回与既有策略拒绝一致的 SOCKS5 应答（`0x02 Not Allowed`），拒绝日志复用限速日志机制，不记录 PSK 等秘密。
+- 匹配规则：条目 `example.com` 匹配 `example.com` 与任意子域 `*.example.com`，不匹配 `evil-example.com`，也不匹配 `example.com.evil.com`。匹配大小写不敏感，目标域名尾随点（如 `example.com.`）会先规范化再匹配。
+- **白名单启用后，IP 字面量目标（IPv4/IPv6，包括以域名形式携带的 IP）一律拒绝**，因为无法核验 IP 的域名归属；需要访问某个服务时请使用域名条目。
+- 配置校验：空字符串、含通配符 `*`、含空格/非法字符、空标签或超长标签的条目会在启动时直接报错拒绝，不会静默忽略。
+
+### 限速：`max_new_connections_per_minute` / `max_bytes_per_second`
+
+- `max_new_connections_per_minute = 0`（默认）：新业务连接速率上限，单位“连接/分钟”，`0` 表示不限。令牌桶容量与补充速率由该值确定；超限的新业务流立即返回 SOCKS5 失败应答，不排队无限等待。
+- `max_bytes_per_second = 0`（默认）：双向合计（上行 + 下行共享同一令牌桶）字节速率上限，单位“字节/秒”，`0` 表示不限。在 relay 拷贝路径写入下游前节流，使用异步等待（不忙等），不引入无界缓冲，每方向缓冲仍受既有 `relay_buffer_bytes` 约束。
+- 两个令牌桶均有界、基于单调时钟、并发安全，内存占用为常数且与连接数无关。负数或超出上限/溢出值会在启动配置校验时报错。
+
+### 出口 IP 信誉自查：`scripts/check-ip-reputation.sh`
+
+脚本不需要 API key、不需要任何秘密，使用公开 DNSBL（Spamhaus ZEN `zen.spamhaus.org`、Barracuda `b.barracudacentral.org`）检查本机公网出口 IPv4：
+
+```bash
+# 自动获取本机公网出口 IP 并查询（DNS/HTTPS 均不可用时可显式传 IP）
+sh scripts/check-ip-reputation.sh
+
+# 显式指定 IP
+sh scripts/check-ip-reputation.sh 203.0.113.10
+```
+
+- 逐项输出 `[CLEAN]` / `[HIT]` / `[ERROR]`，并给出汇总。
+- 退出码：`0` = 全部查询正常且未命中；`1` = 命中黑名单；`3` = 未命中但存在查询失败（与命中区分）；`2` = 参数/非法 IP/缺少 `dig` 或 `host`。
+- 缺少 `dig` 和 `host` 时会给出明确安装提示并非零退出；脚本通过 `sh -n` 语法检查。
 
 ## 部署
 

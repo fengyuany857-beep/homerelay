@@ -8,6 +8,7 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 
 use crate::led::LedController;
 use crate::metrics::Metrics;
+use crate::ratelimit::TokenBucket;
 
 /// 原子指标批量刷新阈值（64 KiB），减少 ARMv7 多流下的缓存行争用。
 pub const STATS_FLUSH_THRESHOLD: u64 = 64 * 1024;
@@ -154,6 +155,7 @@ async fn relay_direction<R, W>(
     mut writer: W,
     buf_size: usize,
     mut acct: DirectionAccounting,
+    byte_limiter: Option<Arc<TokenBucket>>,
 ) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -162,6 +164,8 @@ where
     let mut buf = vec![0u8; buf_size];
     let publish_timer = tokio::time::sleep(STATS_PUBLISH_INTERVAL);
     tokio::pin!(publish_timer);
+    // 已预付费但尚未成功写入的字节数；仅在单方向内保存，大小不超过一次读缓冲。
+    let mut prepaid: usize = 0;
 
     loop {
         let n = read_with_publish(&mut reader, &mut buf, &mut acct, &mut publish_timer).await?;
@@ -175,13 +179,38 @@ where
 
         let mut off = 0usize;
         while off < n {
-            let m = write_with_publish(&mut writer, &buf[off..n], &mut acct, &mut publish_timer)
-                .await?;
+            let remaining = n - off;
+            let was_prepaid = prepaid > 0;
+            let take = if was_prepaid {
+                remaining.min(prepaid)
+            } else if let Some(ref limiter) = byte_limiter {
+                let cap = limiter.capacity().min(remaining as u64) as usize;
+                remaining.min(cap.max(1))
+            } else {
+                remaining
+            };
+            if !was_prepaid {
+                if let Some(ref limiter) = byte_limiter {
+                    limiter.acquire(take as u64).await;
+                }
+            }
+            let m = write_with_publish(
+                &mut writer,
+                &buf[off..off + take],
+                &mut acct,
+                &mut publish_timer,
+            )
+            .await?;
             if m == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "底层写入返回 0 字节",
                 ));
+            }
+            if was_prepaid {
+                prepaid -= m;
+            } else {
+                prepaid += take - m;
             }
             off += m;
             acct.record(m as u64);
@@ -210,11 +239,29 @@ where
 ///
 /// 返回 `(a_to_b_bytes, b_to_a_bytes)`。
 pub async fn relay_bidirectional<A, B>(
+    a: A,
+    b: B,
+    buf_size: usize,
+    metrics: Arc<Metrics>,
+    led: Option<Arc<LedController>>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_bidirectional_limited(a, b, buf_size, metrics, led, None).await
+}
+
+/// 与 [`relay_bidirectional`] 相同，但可选共享字节令牌桶（两个方向合计限速）。
+/// 令牌在写入下游之前获取；若下游只接受部分写入，已预付费额度保留给后续写入，
+/// 不重复扣费。读缓冲仍为固定的 `buf_size`，不引入额外无界队列。
+pub async fn relay_bidirectional_limited<A, B>(
     mut a: A,
     mut b: B,
     buf_size: usize,
     metrics: Arc<Metrics>,
     led: Option<Arc<LedController>>,
+    byte_limiter: Option<Arc<TokenBucket>>,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -225,7 +272,14 @@ where
 
     let m_up = metrics.clone();
     let l_up = led.clone();
-    let a_to_b = relay_direction(ar, bw, buf_size, DirectionAccounting::new(m_up, l_up, true));
+    let lim_up = byte_limiter.clone();
+    let a_to_b = relay_direction(
+        ar,
+        bw,
+        buf_size,
+        DirectionAccounting::new(m_up, l_up, true),
+        lim_up,
+    );
 
     let m_dn = metrics;
     let l_dn = led;
@@ -234,6 +288,7 @@ where
         aw,
         buf_size,
         DirectionAccounting::new(m_dn, l_dn, false),
+        byte_limiter,
     );
 
     tokio::pin!(a_to_b);

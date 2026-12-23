@@ -78,9 +78,105 @@ impl Cidr {
 pub struct OutboundPolicy {
     /// 显式私网放行例外（默认为空，绝不默认开启）。
     allow_exceptions: Vec<Cidr>,
+    /// 目标域名白名单（空 = 不启用）。
+    allow_domains: DomainAllowlist,
     dns_timeout: Duration,
     connect_timeout: Duration,
     dns_limiter: Arc<Semaphore>,
+}
+
+/// 目标域名白名单。条目与目标均规范化为小写 ASCII 并去掉一个尾随点。
+#[derive(Debug, Clone, Default)]
+pub struct DomainAllowlist {
+    entries: Vec<String>,
+}
+
+impl DomainAllowlist {
+    /// 严格解析并校验条目：空字符串、通配符 `*`、空白/非法字符、
+    /// 空标签或过长标签都会返回错误，绝不静默忽略。
+    pub fn parse(entries: &[String]) -> Result<Self, String> {
+        let mut normalized = Vec::with_capacity(entries.len());
+        for raw in entries {
+            normalized.push(validate_domain_entry(raw)?);
+        }
+        normalized.sort();
+        normalized.dedup();
+        Ok(Self {
+            entries: normalized,
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 白名单为空时全部放行；启用时 IP 字面量一律拒绝。
+    pub fn allows(&self, host: &str) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        if host.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        let Some(target) = normalize_target_domain(host) else {
+            return false;
+        };
+        self.entries.iter().any(|entry| {
+            target == *entry
+                || (target.len() > entry.len()
+                    && target.ends_with(entry.as_str())
+                    && target.as_bytes()[target.len() - entry.len() - 1] == b'.')
+        })
+    }
+}
+
+fn validate_domain_entry(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("allow_domains 条目不能为空字符串".into());
+    }
+    if raw.contains('*') {
+        return Err(format!("allow_domains 条目不允许通配符 *: {raw:?}"));
+    }
+    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!("allow_domains 条目不允许包含空白字符: {raw:?}"));
+    }
+    if !raw.is_ascii() {
+        return Err(format!("allow_domains 条目仅支持 ASCII 域名: {raw:?}"));
+    }
+    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(format!("allow_domains 条目长度非法: {raw:?}"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("allow_domains 条目标签非法: {raw:?}"));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return Err(format!("allow_domains 条目包含非法字符: {raw:?}"));
+        }
+    }
+    Ok(lower)
+}
+
+fn normalize_target_domain(host: &str) -> Option<String> {
+    if host.is_empty() || !host.is_ascii() {
+        return None;
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 /// DNS 解析结果数量上限，防止恶意 DNS 响应造成大量连接尝试或内存占用。
@@ -132,10 +228,37 @@ impl OutboundPolicy {
         }
         Ok(Self {
             allow_exceptions,
+            allow_domains: DomainAllowlist::default(),
             dns_timeout,
             connect_timeout,
             dns_limiter: Arc::new(Semaphore::new(max_dns_jobs.max(1))),
         })
+    }
+
+    /// 配置域名白名单（空数组保持既有行为）。
+    pub fn with_allow_domains(mut self, allow_domains: &[String]) -> Result<Self, String> {
+        self.allow_domains = DomainAllowlist::parse(allow_domains)?;
+        Ok(self)
+    }
+
+    /// 在 DNS 解析之前按目标域名执行白名单判定。
+    /// 白名单启用时，任何 IPv4/IPv6 字面量目标（包括以域名字段携带的 IP）一律拒绝。
+    pub fn check_target_allowed(&self, target: &OpenTarget) -> Result<(), PolicyError> {
+        if !self.allow_domains.is_enabled() {
+            return Ok(());
+        }
+        match &target.addr {
+            TargetAddr::Ipv4(_) | TargetAddr::Ipv6(_) => Err(PolicyError::Denied(
+                "域名白名单已启用，拒绝 IP 字面量目标".into(),
+            )),
+            TargetAddr::Domain(host) => {
+                if self.allow_domains.allows(host) {
+                    Ok(())
+                } else {
+                    Err(PolicyError::Denied(format!("目标域名不在白名单内: {host}")))
+                }
+            }
+        }
     }
 
     pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
@@ -173,6 +296,8 @@ impl OutboundPolicy {
         &self,
         target: &OpenTarget,
     ) -> Result<(TcpStream, SocketAddr), PolicyError> {
+        // 白名单必须在任何 DNS 查询之前执行。
+        self.check_target_allowed(target)?;
         let approved_addrs: Vec<SocketAddr> = match &target.addr {
             TargetAddr::Ipv4(v4) => {
                 let ip = IpAddr::V4(*v4);
@@ -430,5 +555,108 @@ mod tests {
         assert!(policy.is_ip_allowed("127.0.0.1".parse().unwrap()));
         assert!(!policy.is_ip_allowed("127.0.0.2".parse().unwrap()));
         assert!(!policy.is_ip_allowed("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn domain_allowlist_matching_rules() {
+        let list = DomainAllowlist::parse(&["Example.COM".into()]).unwrap();
+        assert!(list.allows("example.com"));
+        assert!(list.allows("EXAMPLE.COM"));
+        assert!(list.allows("example.com."));
+        assert!(list.allows("www.example.com"));
+        assert!(list.allows("A.B.Example.com."));
+        assert!(!list.allows("evil-example.com"));
+        assert!(!list.allows("example.com.evil.com"));
+        assert!(!list.allows("example.com.."));
+        assert!(!list.allows("notexample.com"));
+        // IP 字面量无论以何种形式出现都拒绝。
+        assert!(!list.allows("127.0.0.1"));
+        assert!(!list.allows("::1"));
+    }
+
+    #[test]
+    fn empty_allowlist_allows_all_and_rejects_nothing() {
+        let list = DomainAllowlist::parse(&[]).unwrap();
+        assert!(!list.is_enabled());
+        assert!(list.allows("anything.example"));
+        assert!(list.allows("1.2.3.4"));
+        let policy = OutboundPolicy::new(&[], Duration::from_secs(2), Duration::from_secs(2), 4)
+            .unwrap()
+            .with_allow_domains(&[])
+            .unwrap();
+        let target = OpenTarget {
+            addr: TargetAddr::Ipv4(Ipv4Addr::new(1, 2, 3, 4)),
+            port: 80,
+        };
+        assert!(policy.check_target_allowed(&target).is_ok());
+    }
+
+    #[test]
+    fn enabled_allowlist_rejects_ip_literals_and_other_domains() {
+        let policy = OutboundPolicy::new(&[], Duration::from_secs(2), Duration::from_secs(2), 4)
+            .unwrap()
+            .with_allow_domains(&["example.com".into()])
+            .unwrap();
+        assert!(policy
+            .check_target_allowed(&OpenTarget {
+                addr: TargetAddr::Domain("sub.example.com".into()),
+                port: 443,
+            })
+            .is_ok());
+        for target in [
+            OpenTarget {
+                addr: TargetAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1)),
+                port: 80,
+            },
+            OpenTarget {
+                addr: TargetAddr::Ipv6("2606:4700:4700::1111".parse().unwrap()),
+                port: 443,
+            },
+            OpenTarget {
+                addr: TargetAddr::Domain("127.0.0.1".into()),
+                port: 80,
+            },
+            OpenTarget {
+                addr: TargetAddr::Domain("evil-example.com".into()),
+                port: 80,
+            },
+            OpenTarget {
+                addr: TargetAddr::Domain("example.com.evil.com".into()),
+                port: 80,
+            },
+            OpenTarget {
+                addr: TargetAddr::Domain("other.org".into()),
+                port: 80,
+            },
+        ] {
+            assert!(matches!(
+                policy.check_target_allowed(&target),
+                Err(PolicyError::Denied(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_allowlist_entries_are_rejected() {
+        for bad in [
+            "",
+            "*.example.com",
+            "exa mple.com",
+            " example.com",
+            "example.com ",
+            ".example.com",
+            "example..com",
+            "example.com..",
+            "exa_mple.com",
+            "http://example.com",
+            "-example.com",
+            "example-.com",
+            "例子.com",
+        ] {
+            assert!(
+                DomainAllowlist::parse(&[bad.to_string()]).is_err(),
+                "expected invalid allow_domains entry: {bad:?}"
+            );
+        }
     }
 }

@@ -84,6 +84,9 @@ async fn e2e_correct_psk_and_byte_exact_transfer() {
         led_root: "/nonexistent/leds".into(),
         // 仅在隔离测试中显式允许回环 echo 地址
         allow_private_cidrs: vec![format!("{}/32", echo_addr.ip())],
+        allow_domains: vec![],
+        max_new_connections_per_minute: 0,
+        max_bytes_per_second: 0,
         status_listen: None,
         log_level: "warn".into(),
     };
