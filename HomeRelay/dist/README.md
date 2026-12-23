@@ -2,7 +2,7 @@
 
 HomeRelay 是为 Xunlei OneCloud WS1608（Amlogic S805 / ARMv7-A / 1 GB RAM）与 Linux x86_64 云主机设计的极简个人反向隧道 SOCKS5 代理。
 
-> **当前状态提示**：G1（源码/测试）与 G2（双架构静态 musl 交叉编译制品与 ELF 校验）的构建与测试证据已齐全，待验收方确认；本仓库 `dist/` 已包含双架构静态二进制、配置样例、systemd unit、协议/测试文档与 `SHA256SUMS`。**G3（WS1608 实机 RSS/LED/48 小时浸泡）与 G4（真实住宅宽带出口）仍为 PENDING**，待实机与真实网络环境验证。`TEST-REPORT.md` 中的运行指标来自 x86_64 musl 本机回环实测，**非 WS1608 实机数据**；ARM QEMU 冒烟因构建机缺少 `qemu-arm`/`qemu-arm-static` 已明确标记 `SKIPPED`。详见 `TEST-REPORT.md`。
+> **当前状态提示（候选最终修订）**：源码/测试修订 `29a4220`（HR-OPT-01/02/03 全部修复与回归测试）、打包修订见本发布提交（短哈希见发布包文件名 `HomeRelay-<hash>-opt.zip` 与 `state/PROGRESS.md`）。G1（81 项原生功能/安全/回归测试全绿）与 G2（双架构静态 musl 交叉编译制品与严格 ELF 校验）在本轮最终门禁中均通过（`scripts/build-and-verify.sh` 退出码 0）；`dist/` 已包含由本修订重新构建并验证的双架构静态二进制、配置样例、systemd unit、协议/测试文档与 `SHA256SUMS`。**G3（WS1608 实机 RSS/LED/48 小时浸泡）与 G4（真实住宅宽带出口）仍为 PENDING**，待实机与真实网络环境验证。`TEST-REPORT.md` 中的运行指标与基准数据来自 x86_64 musl 本机回环实测，**非 WS1608 实机数据**；ARM QEMU 冒烟因构建机缺少 `qemu-arm`/`qemu-arm-static` 已明确标记 `SKIPPED`。详见 `TEST-REPORT.md` 与随包提供的 `validation/BENCH-RESULTS.md`、`validation/FINAL-REPORT.md`。
 
 ## 1. `dist/` 交付清单
 
@@ -23,30 +23,40 @@ HomeRelay 是为 Xunlei OneCloud WS1608（Amlogic S805 / ARMv7-A / 1 GB RAM）�
 
 ## 2. 在构建机上编译双架构静态二进制
 
-工具链由仓库内 `homerelay/rust-toolchain.toml` 钉定为 Rust `1.100.1`（`profile = "minimal"`，目标含 `armv7-unknown-linux-musleabihf` 与 `x86_64-unknown-linux-musl`），依赖由 `homerelay/Cargo.lock` 锁定。无需修改系统配置，可将 `rustup`/`cargo` 安装在用户目录。
+工具链由仓库内 `homerelay/rust-toolchain.toml` 钉定为 Rust `1.100.1`（`profile = "minimal"`，目标含 `armv7-unknown-linux-musleabihf` 与 `x86_64-unknown-linux-musl`），依赖由 `homerelay/Cargo.lock`（SHA256 `4a21bb0ce37979954c70910bbf6ebd9c7336201e1a39a4d7bd494a3e846098c6`）锁定。无需修改系统配置，可将 `rustup`/`cargo` 安装在用户目录。
 
 ```bash
 cd homerelay
+export CARGO_NET_OFFLINE=true                 # 可复现的离线 `--locked` 构建
+export CARGO_TARGET_DIR=/path/to/target       # 可选：独立构建输出目录（脚本已支持）
 bash scripts/build-and-verify.sh
 ```
 
-脚本按以下顺序执行（任一步骤失败即非零退出）：
+脚本按以下顺序执行（任一步骤失败即非零退出；本轮最终运行退出码 0，日志见 `validation/` 与工作区 `state/logs/hr-opt-05-build-verify.log`）：
 
-1. 检查 `rustc`/`cargo` 版本并确保两个 musl 目标已安装；
+1. 检查 `rustc`/`cargo` 版本；两个 musl 目标已安装时直接复用（仅缺失时尝试 `rustup target add`）；
 2. 检查 `Cargo.lock` 存在且与 `Cargo.toml` 一致（`cargo metadata --locked`，缺失或不一致时拒绝继续）；
-3. 执行 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked --target x86_64-unknown-linux-musl`；
-4. 对两个目标执行 `cargo tree --locked` 依赖审计，出现 `openssl-sys`/`ring`/`aws-lc-rs`/`cc` 等原生构建依赖即失败；
+3. 执行 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked --target x86_64-unknown-linux-musl`（本轮 81 passed, 0 failed）；
+4. 对两个目标执行 `cargo tree --locked` 依赖审计（ARMv7 92 个、x86_64 musl 94 个唯一 crate），出现 `openssl-sys`/`ring`/`aws-lc-rs`/`cc` 等原生构建依赖即失败；
 5. 以 `--release --locked` 构建两个目标，并将制品复制到 `dist/homerelay-linux-armv7-musl` 与 `dist/homerelay-linux-x86_64-musl`；
 6. 使用 `python3 scripts/validate-elf.py` 逐项校验 ELF32/EABI5/hard-float/静态、ELF64 静态、无 `PT_INTERP`、无 `DT_NEEDED`，并输出字节数与 SHA256；
-7. 若宿主机存在 `qemu-arm`/`qemu-arm-static` 则执行 ARM `--help` 仿真冒烟，否则明确输出 `SKIPPED`（不冒充通过）；
+7. 若宿主机存在 `qemu-arm`/`qemu-arm-static` 则执行 ARM `--help` 仿真冒烟，否则明确输出 `SKIPPED`（不冒充通过；本轮输出 `SKIPPED`）；
 8. 执行 `scripts/measure-profiles.sh`，构建 x86_64 musl debug/release 双 profile 并做回环本机实测（仅作宿主参考，非 WS1608 实机数据）；
 9. 在 `dist/` 内生成覆盖全部打包文件的 `SHA256SUMS`（双二进制、配置、service、README、PROTOCOL、TEST-REPORT）。
+
+本轮最终制品（源码修订 `29a4220`，工具链 1.100.1，`CARGO_NET_OFFLINE=true`）：
+
+| 制品 | 字节数 | SHA256 |
+| --- | ---: | --- |
+| `dist/homerelay-linux-armv7-musl` | 1,412,476 | `a586b308f8cd29e7f4afdd90c54a7d55f8591cbf69c454f536d51a08d6272dd7` |
+| `dist/homerelay-linux-x86_64-musl` | 1,746,216 | `d15026b50e7eddd45ca728adb250d322251263a6555e52c7c0a9db110cdd4514` |
 
 构建完成后可在 `dist/` 内复核校验和：
 
 ```bash
 cd ../dist
 sha256sum -c SHA256SUMS
+# 预期 9 项全部 OK（双二进制 + 配置 + service + README + PROTOCOL + TEST-REPORT）
 ```
 
 若需手动对比 `opt-level = "3"` 体积，可在已安装工具链与锁文件的前提下执行：
@@ -55,6 +65,17 @@ sha256sum -c SHA256SUMS
 cargo build --profile release-fast --locked --target armv7-unknown-linux-musleabihf
 cargo build --profile release-fast --locked --target x86_64-unknown-linux-musl
 ```
+
+### 2.1 HR-OPT-04 可复现基准脚本
+
+仓库 `scripts/` 提供 HR-OPT-04 受控基准脚本（仅 x86_64 musl 本机回环，不代表 WS1608/ARM 性能）：
+
+- `scripts/bench-dataplane.rs`：仅 std 的数据面夹具（echo/bulk/interactive/lowrate/verify），可离线编译为静态 musl：
+  `rustc --edition 2021 -O --target x86_64-unknown-linux-musl -C linker=rust-lld -C target-feature=+crt-static -C link-arg=-s scripts/bench-dataplane.rs -o bench-dataplane`；
+- `scripts/bench-ablation.py`：A/B/C/D 四档 3 轮 13 场景汇总，生成 `bench-summary.json`、`bench-raw-*.json` 与运行日志；
+- `scripts/bench-syscalls.py`：独立 `strace -f -c` 系统调用计数（其计时不用于吞吐/CPU 结论；本轮 156 样本基准未包含该项）。
+
+完整测量口径见冻结计划 `BENCH-PLAN.md`，数据与局限见随包 `validation/BENCH-RESULTS.md`（工作区 `state/BENCH-RESULTS.md`）。
 
 ## 3. 生成随机 PSK 与文件权限
 
