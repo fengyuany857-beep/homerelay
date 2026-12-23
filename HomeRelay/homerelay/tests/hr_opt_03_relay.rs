@@ -41,6 +41,36 @@ async fn noise_pair_over_duplex(
     )
 }
 
+fn json_u64(metrics: &Metrics, field: &str) -> u64 {
+    let json = metrics.to_status_json();
+    let needle = format!("\"{field}\":");
+    json.split(&needle)
+        .nth(1)
+        .unwrap_or_else(|| panic!("field {field} missing in {json}"))
+        .split([',', '}'])
+        .next()
+        .expect("field value")
+        .parse()
+        .expect("field is integer")
+}
+
+async fn wait_metrics<F: FnMut(&Metrics) -> bool>(
+    metrics: &Metrics,
+    mut cond: F,
+    limit: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if cond(metrics) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// 只在 flush 时才把已接受字节写入下游的 AsyncWrite 包装器（模拟用户态缓冲）。
 /// 用于验证 relay 不能假定 write_all 已把字节送达对端。
 struct FlushGate<S> {
@@ -200,6 +230,64 @@ impl AsyncWrite for FaultyIo {
             Some(kind) => Poll::Ready(Err(io::Error::new(kind, "injected shutdown error"))),
             None => Poll::Ready(Ok(())),
         }
+    }
+}
+
+/// 只接受固定字节数后永久 Pending（或返回指定错误）的测试写入端。
+struct PartialWriteIo {
+    limit: usize,
+    accepted: Arc<AtomicUsize>,
+    error_after_limit: Option<io::ErrorKind>,
+}
+
+impl PartialWriteIo {
+    fn new(limit: usize, error_after_limit: Option<io::ErrorKind>) -> (Self, Arc<AtomicUsize>) {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                limit,
+                accepted: accepted.clone(),
+                error_after_limit,
+            },
+            accepted,
+        )
+    }
+}
+
+impl AsyncRead for PartialWriteIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for PartialWriteIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        src: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let used = self.accepted.load(Ordering::SeqCst);
+        if used < self.limit && !src.is_empty() {
+            let n = (self.limit - used).min(src.len());
+            self.accepted.fetch_add(n, Ordering::SeqCst);
+            return Poll::Ready(Ok(n));
+        }
+        match self.error_after_limit {
+            Some(kind) => Poll::Ready(Err(io::Error::new(kind, "injected write error"))),
+            None => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -562,5 +650,317 @@ async fn hr_opt_03a_concurrent_interactive_relays_preserve_bytes() {
             .await
             .expect("concurrent relay task timed out")
             .expect("concurrent relay task panicked");
+    }
+}
+
+/// B-原失败例：长连接低速率流量在首个块之后不足 64 KiB 时，计数长期不发布；
+/// 修复后双向 pending 字节必须在有界时间内发布到状态计数器。
+#[tokio::test]
+async fn hr_opt_03b_low_rate_long_lived_stream_publishes_within_bounded_time() {
+    let (a_relay, mut app) = tokio::io::duplex(4096);
+    let (b_relay, mut remote) = tokio::io::duplex(4096);
+    let metrics = Metrics::new();
+    let relay = tokio::spawn(relay_bidirectional(
+        a_relay,
+        b_relay,
+        8192,
+        metrics.clone(),
+        None,
+    ));
+
+    // 第一批小流量（触发候选实现的一次性 marked_first 提交）。
+    app.write_all(&[0x11u8; 100]).await.unwrap();
+    let mut got = [0u8; 100];
+    timeout(Duration::from_secs(1), remote.read_exact(&mut got))
+        .await
+        .expect("first up chunk timed out")
+        .expect("first up chunk failed");
+    remote.write_all(&[0x22u8; 120]).await.unwrap();
+    let mut got_dn = [0u8; 120];
+    timeout(Duration::from_secs(1), app.read_exact(&mut got_dn))
+        .await
+        .expect("first down chunk timed out")
+        .expect("first down chunk failed");
+
+    // 等第一个发布周期过去，再发送低于 64 KiB 的后续流量并保持连接打开。
+    sleep(Duration::from_millis(300)).await;
+    app.write_all(&[0x33u8; 100]).await.unwrap();
+    let mut got2 = [0u8; 100];
+    timeout(Duration::from_secs(1), remote.read_exact(&mut got2))
+        .await
+        .expect("second up chunk timed out")
+        .expect("second up chunk failed");
+    remote.write_all(&[0x44u8; 130]).await.unwrap();
+    let mut got_dn2 = [0u8; 130];
+    timeout(Duration::from_secs(1), app.read_exact(&mut got_dn2))
+        .await
+        .expect("second down chunk timed out")
+        .expect("second down chunk failed");
+
+    // 连接仍保持打开，无 EOF；修复后应在有界时间（< 1s）内发布累计字节数。
+    let ok = wait_metrics(
+        &metrics,
+        |m| json_u64(m, "bytes_up") == 200 && json_u64(m, "bytes_down") == 250,
+        Duration::from_millis(900),
+    )
+    .await;
+    assert!(
+        ok,
+        "low-rate pending bytes not published in bounded time: {}",
+        metrics.to_status_json()
+    );
+    relay.abort();
+    let _ = relay.await;
+}
+
+/// B-阈值边界：恰好 64 KiB 的流量应通过字节阈值立即发布，不依赖时间轮询。
+#[tokio::test]
+async fn hr_opt_03b_threshold_boundary_publishes_exact_bytes() {
+    let (a_relay, mut app) = tokio::io::duplex(256 * 1024);
+    let (b_relay, mut remote) = tokio::io::duplex(256 * 1024);
+    let metrics = Metrics::new();
+    let relay = tokio::spawn(relay_bidirectional(
+        a_relay,
+        b_relay,
+        8192,
+        metrics.clone(),
+        None,
+    ));
+
+    let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+    let remote_task = tokio::spawn(async move {
+        let mut got = vec![0u8; expected.len()];
+        timeout(Duration::from_secs(3), remote.read_exact(&mut got))
+            .await
+            .expect("threshold upload read timed out")
+            .expect("threshold upload read failed");
+        assert_eq!(got, expected);
+        // 反向也发送恰好 64 KiB。
+        remote.write_all(&got).await.unwrap();
+    });
+
+    app.write_all(&payload).await.unwrap();
+    let mut app_got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), app.read_exact(&mut app_got))
+        .await
+        .expect("threshold download read timed out")
+        .expect("threshold download read failed");
+    assert_eq!(app_got, payload);
+    timeout(Duration::from_secs(3), remote_task)
+        .await
+        .expect("threshold remote task hung")
+        .expect("threshold remote task panicked");
+
+    // 不等待 250ms 时间发布：阈值发布应已使两个方向精确等于 65536。
+    assert!(
+        wait_metrics(
+            &metrics,
+            |m| json_u64(m, "bytes_up") == 65_536 && json_u64(m, "bytes_down") == 65_536,
+            Duration::from_millis(100),
+        )
+        .await,
+        "threshold boundary not published exactly: {}",
+        metrics.to_status_json()
+    );
+    relay.abort();
+    let _ = relay.await;
+}
+
+/// B-绕过例：取消/丢弃 relay 任务时，尚未发布的本地 pending 也必须提交且不重复计数。
+#[tokio::test]
+async fn hr_opt_03b_cancellation_commits_pending_without_double_count() {
+    let (a_relay, mut app) = tokio::io::duplex(4096);
+    let (b_relay, mut remote) = tokio::io::duplex(4096);
+    let metrics = Metrics::new();
+    let relay = tokio::spawn(relay_bidirectional(
+        a_relay,
+        b_relay,
+        8192,
+        metrics.clone(),
+        None,
+    ));
+
+    // 每个方向先发送一块（候选会立即提交第一块），再发送一块进入 pending。
+    app.write_all(&[0x01u8; 100]).await.unwrap();
+    let mut got_up1 = [0u8; 100];
+    timeout(Duration::from_secs(1), remote.read_exact(&mut got_up1))
+        .await
+        .expect("up1 timed out")
+        .expect("up1 failed");
+    remote.write_all(&[0x02u8; 110]).await.unwrap();
+    let mut got_dn1 = [0u8; 110];
+    timeout(Duration::from_secs(1), app.read_exact(&mut got_dn1))
+        .await
+        .expect("dn1 timed out")
+        .expect("dn1 failed");
+
+    app.write_all(&[0x03u8; 200]).await.unwrap();
+    let mut got_up2 = [0u8; 200];
+    timeout(Duration::from_secs(1), remote.read_exact(&mut got_up2))
+        .await
+        .expect("up2 timed out")
+        .expect("up2 failed");
+    remote.write_all(&[0x04u8; 220]).await.unwrap();
+    let mut got_dn2 = [0u8; 220];
+    timeout(Duration::from_secs(1), app.read_exact(&mut got_dn2))
+        .await
+        .expect("dn2 timed out")
+        .expect("dn2 failed");
+
+    // 第二块已成功送达对端但尚未达到 64 KiB 阈值；立即取消任务。
+    relay.abort();
+    let _ = relay.await;
+
+    assert!(
+        wait_metrics(
+            &metrics,
+            |m| json_u64(m, "bytes_up") == 300 && json_u64(m, "bytes_down") == 330,
+            Duration::from_millis(200),
+        )
+        .await,
+        "pending bytes lost on cancellation/drop: {}",
+        metrics.to_status_json()
+    );
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(json_u64(&metrics, "bytes_up"), 300);
+    assert_eq!(json_u64(&metrics, "bytes_down"), 330);
+}
+
+/// B：部分写被接受后取消，已接受字节必须计入且不能重复计数。
+#[tokio::test]
+async fn hr_opt_03b_partial_write_then_cancel_counts_accepted_bytes() {
+    let (a_relay, mut app) = tokio::io::duplex(4096);
+    let (b_partial, accepted) = PartialWriteIo::new(50, None);
+    let metrics = Metrics::new();
+    let relay = tokio::spawn(relay_bidirectional(
+        a_relay,
+        b_partial,
+        8192,
+        metrics.clone(),
+        None,
+    ));
+
+    app.write_all(&[0x55u8; 200]).await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if accepted.load(Ordering::SeqCst) == 50 {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("partial write was not accepted");
+    relay.abort();
+    let _ = relay.await;
+
+    assert!(
+        wait_metrics(
+            &metrics,
+            |m| json_u64(m, "bytes_up") == 50,
+            Duration::from_millis(200),
+        )
+        .await,
+        "partial accepted bytes not committed on cancel: {}",
+        metrics.to_status_json()
+    );
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(json_u64(&metrics, "bytes_up"), 50);
+}
+
+/// B：部分写后底层写错误，已接受字节仍计入，错误必须返回。
+#[tokio::test]
+async fn hr_opt_03b_partial_write_then_error_counts_accepted_bytes() {
+    let (a_relay, mut app) = tokio::io::duplex(4096);
+    let (b_partial, _accepted) = PartialWriteIo::new(50, Some(io::ErrorKind::BrokenPipe));
+    let metrics = Metrics::new();
+    app.write_all(&[0x66u8; 200]).await.unwrap();
+    let res = timeout(
+        Duration::from_secs(1),
+        relay_bidirectional(a_relay, b_partial, 8192, metrics.clone(), None),
+    )
+    .await
+    .expect("relay hung after partial write error")
+    .expect_err("write error must propagate");
+    assert_eq!(res.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        json_u64(&metrics, "bytes_up"),
+        50,
+        "partial accepted bytes before error must be counted exactly once"
+    );
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(json_u64(&metrics, "bytes_up"), 50);
+}
+
+/// B-合法对照：正常 EOF 结束时累计值精确且状态 JSON 多次查询保持稳定；
+/// 多个并发 relay 共享同一 Metrics 时合计无重复计数。
+#[tokio::test]
+async fn hr_opt_03b_normal_completion_and_shared_metrics_are_exact() {
+    let metrics = Metrics::new();
+    let mut handles = Vec::new();
+    for stream_id in 0..2u8 {
+        let m = metrics.clone();
+        handles.push(tokio::spawn(async move {
+            let (a_relay, mut app) = tokio::io::duplex(4096);
+            let (b_relay, mut remote) = tokio::io::duplex(4096);
+            let relay = tokio::spawn(relay_bidirectional(a_relay, b_relay, 1024, m, None));
+            let up_len = 300 + stream_id as usize * 10;
+            let dn_len = 400 + stream_id as usize * 10;
+            let up = vec![stream_id + 1; up_len];
+            let dn = vec![stream_id + 2; dn_len];
+            let dn_remote = dn.clone();
+            let remote_task = tokio::spawn(async move {
+                let mut got = vec![0u8; up_len];
+                timeout(Duration::from_secs(2), remote.read_exact(&mut got))
+                    .await
+                    .expect("normal up read timed out")
+                    .expect("normal up read failed");
+                assert_eq!(got, up);
+                remote.write_all(&dn_remote).await.unwrap();
+                remote.shutdown().await.unwrap();
+            });
+            let dn_expected = dn.clone();
+            let (mut ar, mut aw) = tokio::io::split(&mut app);
+            let up_clone = vec![stream_id + 1; up_len];
+            timeout(Duration::from_secs(3), async {
+                let w = async move {
+                    aw.write_all(&up_clone).await.unwrap();
+                    aw.shutdown().await.unwrap();
+                };
+                let r = async move {
+                    let mut got = vec![0u8; dn_len];
+                    ar.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, dn_expected);
+                };
+                tokio::join!(w, r);
+            })
+            .await
+            .expect("normal completion roundtrip timed out");
+            timeout(Duration::from_secs(2), remote_task)
+                .await
+                .expect("normal remote task hung")
+                .expect("normal remote task panicked");
+            let (res_up, res_dn) = timeout(Duration::from_secs(2), relay)
+                .await
+                .expect("normal relay task hung")
+                .expect("normal relay task panicked")
+                .expect("normal relay returned error");
+            assert_eq!(res_up as usize, up_len);
+            assert_eq!(res_dn as usize, dn_len);
+        }));
+    }
+    for h in handles {
+        timeout(Duration::from_secs(5), h)
+            .await
+            .expect("shared metrics relay timed out")
+            .expect("shared metrics relay panicked");
+    }
+    // 两路合计：up = 300+310 = 610，down = 400+410 = 810。
+    assert_eq!(json_u64(&metrics, "bytes_up"), 610);
+    assert_eq!(json_u64(&metrics, "bytes_down"), 810);
+    for _ in 0..5 {
+        assert_eq!(json_u64(&metrics, "bytes_up"), 610);
+        assert_eq!(json_u64(&metrics, "bytes_down"), 810);
     }
 }
