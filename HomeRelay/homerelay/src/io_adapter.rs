@@ -87,18 +87,20 @@ impl<S> NoiseFramedStream<S> {
         self.rx_end = rem;
     }
 
-    fn poll_fill_rx(&mut self, inner: &mut S, cx: &mut Context<'_>, need: usize) -> Poll<io::Result<usize>>
+    fn poll_fill_rx(&mut self, cx: &mut Context<'_>, need: usize) -> Poll<io::Result<usize>>
     where
         S: AsyncRead + Unpin,
     {
         if self.rx_end - self.rx_pos >= need {
             return Poll::Ready(Ok(self.rx_end - self.rx_pos));
         }
-        if self.rx_pos > 0 && (self.rx_buf.len() - self.rx_pos < need || self.rx_end == self.rx_buf.len()) {
+        if self.rx_pos > 0
+            && (self.rx_buf.len() - self.rx_pos < need || self.rx_end == self.rx_buf.len())
+        {
             self.compact_rx();
         }
         let mut rb = ReadBuf::new(&mut self.rx_buf[self.rx_end..]);
-        match Pin::new(inner).poll_read(cx, &mut rb) {
+        match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {
@@ -143,7 +145,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseFramedStream<S> {
                 ReadState::NeedHeader => {
                     let avail = this.rx_end - this.rx_pos;
                     if avail < FRAME_HEADER_LEN {
-                        match this.poll_fill_rx(&mut this.inner, cx, FRAME_HEADER_LEN) {
+                        match this.poll_fill_rx(cx, FRAME_HEADER_LEN) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => {
                                 this.read_state = ReadState::Failed;
@@ -205,7 +207,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseFramedStream<S> {
                     let target_len = *len;
                     let avail = this.rx_end - this.rx_pos;
                     if avail < target_len {
-                        match this.poll_fill_rx(&mut this.inner, cx, target_len) {
+                        match this.poll_fill_rx(cx, target_len) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => {
                                 this.read_state = ReadState::Failed;
