@@ -12,8 +12,9 @@ const STATS_FLUSH_THRESHOLD: u64 = 64 * 1024;
 /// 有界双向 TCP 转发器（每方向默认 8 KiB 缓冲），支持正确的 TCP 半关闭传播与确定性取消。
 ///
 /// 优化点：
-/// - 去掉热路径逐块 `flush()`，避免在 `yamux::Stream -> NoiseFramedStream` 上打断批处理并放大加密帧头开销；
-///   仅在 EOF 半关闭前统一 `flush()` 并 `shutdown()`。
+/// - 每块写入后调用 `flush()`，确保 `NoiseFramedStream` 在底层部分写/背压下把整条加密记录
+///   驱动完成后再等待下一次可读事件；否则交互式请求/响应（无 EOF）会永久滞留帧尾。
+///   同时在 EOF 半关闭前传播 `flush()` / `shutdown()` 错误。
 /// - 本地累加转发字节数，满 64 KiB 或流结束时再写入共享 `AtomicU64` 与 LED 活动标志。
 ///
 /// 返回 `(a_to_b_bytes, b_to_a_bytes)`。
@@ -55,11 +56,17 @@ where
                         l.mark_activity();
                     }
                 }
-                let _ = bw.flush().await;
-                let _ = bw.shutdown().await;
+                bw.flush().await?;
+                bw.shutdown().await?;
                 break;
             }
             if let Err(e) = bw.write_all(&buf[..n]).await {
+                if pending > 0 {
+                    m_up.add_bytes_up(pending);
+                }
+                return Err(e);
+            }
+            if let Err(e) = bw.flush().await {
                 if pending > 0 {
                     m_up.add_bytes_up(pending);
                 }
@@ -104,11 +111,17 @@ where
                         l.mark_activity();
                     }
                 }
-                let _ = aw.flush().await;
-                let _ = aw.shutdown().await;
+                aw.flush().await?;
+                aw.shutdown().await?;
                 break;
             }
             if let Err(e) = aw.write_all(&buf[..n]).await {
+                if pending > 0 {
+                    m_dn.add_bytes_down(pending);
+                }
+                return Err(e);
+            }
+            if let Err(e) = aw.flush().await {
                 if pending > 0 {
                     m_dn.add_bytes_down(pending);
                 }
@@ -129,8 +142,27 @@ where
         Ok::<u64, io::Error>(total)
     };
 
-    let (r1, r2) = tokio::join!(a_to_b, b_to_a);
-    let up = r1?;
-    let dn = r2?;
-    Ok((up, dn))
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+    let mut up: Option<u64> = None;
+    let mut dn: Option<u64> = None;
+    loop {
+        if let (Some(up_bytes), Some(dn_bytes)) = (up, dn) {
+            return Ok((up_bytes, dn_bytes));
+        }
+        tokio::select! {
+            res = &mut a_to_b, if up.is_none() => {
+                match res {
+                    Ok(n) => up = Some(n),
+                    Err(e) => return Err(e),
+                }
+            }
+            res = &mut b_to_a, if dn.is_none() => {
+                match res {
+                    Ok(n) => dn = Some(n),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
 }
