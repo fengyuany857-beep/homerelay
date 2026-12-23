@@ -15,12 +15,19 @@ fail() {
 
 cd "${ROOT_DIR}"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+export CARGO_NET_OFFLINE=true
+
 echo "=== 1. 检查工具链与目标 ==="
 rustc --version
 cargo --version
-rustup target add armv7-unknown-linux-musleabihf
-rustup target add x86_64-unknown-linux-musl
+for target in armv7-unknown-linux-musleabihf x86_64-unknown-linux-musl; do
+  if ! rustup target list --installed | grep -qx "${target}"; then
+    rustup target add "${target}" || fail "无法安装 Rust 目标 ${target}"
+  fi
+done
 rustup target list --installed
+echo "CARGO_TARGET_DIR=${TARGET_DIR}"
 
 echo "=== 2. Cargo.lock 存在性与一致性检查（禁止静默生成） ==="
 if [[ ! -f Cargo.lock ]]; then
@@ -80,8 +87,8 @@ if ! cargo build --release --locked --target x86_64-unknown-linux-musl; then
 fi
 
 mkdir -p "${DIST_DIR}"
-cp "target/armv7-unknown-linux-musleabihf/release/homerelay" "${DIST_DIR}/homerelay-linux-armv7-musl"
-cp "target/x86_64-unknown-linux-musl/release/homerelay" "${DIST_DIR}/homerelay-linux-x86_64-musl"
+cp "${TARGET_DIR}/armv7-unknown-linux-musleabihf/release/homerelay" "${DIST_DIR}/homerelay-linux-armv7-musl"
+cp "${TARGET_DIR}/x86_64-unknown-linux-musl/release/homerelay" "${DIST_DIR}/homerelay-linux-x86_64-musl"
 echo "OK: 已复制双架构 release 制品到 ${DIST_DIR}"
 
 echo "=== 6. ELF 制品校验（逐项判定，失败非零退出；校验工具失败同样非零） ==="
