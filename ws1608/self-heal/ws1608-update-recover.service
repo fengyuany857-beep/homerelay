@@ -1,7 +1,7 @@
 [Unit]
 Description=Recover unfinished HomeRelay safe-update transaction
 After=network-online.target
-Before=homerelay-healthcheck.timer
+Before=homerelay-client.service homerelay-healthcheck.timer
 
 [Service]
 Type=oneshot

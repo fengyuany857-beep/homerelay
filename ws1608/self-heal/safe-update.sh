@@ -22,19 +22,40 @@ TXN_FILE="${TXN_FILE:-/var/lib/ws1608/update-txn}"
 source "$(dirname "${BASH_SOURCE[0]}")/health-lib.sh"
 
 if [[ "${1:-}" == "--recover" ]]; then
-  if [[ -f "${TXN_FILE}" ]]; then
-    echo "[safe-update] 发现未完成事务，执行恢复回滚" >&2
-    # shellcheck disable=SC1090
-    source "${TXN_FILE}"
-    [[ "${TXN_BACKUP_BIN:-0}" == 1 && -f "${BIN_DEST}.bak" ]] && install -m 0755 "${BIN_DEST}.bak" "${BIN_DEST}.tmp.$$" && mv -f "${BIN_DEST}.tmp.$$" "${BIN_DEST}"
-    [[ "${TXN_BACKUP_CFG:-0}" == 1 && -f "${CFG_DEST}.bak" ]] && install -m 0644 "${CFG_DEST}.bak" "${CFG_DEST}.tmp.$$" && mv -f "${CFG_DEST}.tmp.$$" "${CFG_DEST}"
-    systemctl restart "${UNIT}" || echo "[safe-update] 恢复后重启失败，请经救援 SSH 检查" >&2
-    rm -f "${TXN_FILE}"
-    echo "[safe-update] 恢复完成" >&2
-  else
-    echo "[safe-update] 无未完成事务"
+  exec 9>"${LOCK_FILE}"
+  flock -w 30 9 || { echo "[safe-update] 无法获取更新锁，恢复中止" >&2; exit 1; }
+  if [[ ! -f "${TXN_FILE}" ]]; then
+    echo "[safe-update] 无未完成事务"; exit 0
   fi
-  exit 0
+  echo "[safe-update] 发现未完成事务，执行恢复回滚" >&2
+  # shellcheck disable=SC1090
+  source "${TXN_FILE}"
+  ok=1
+  if [[ "${TXN_BACKUP_BIN:-0}" == 1 ]]; then
+    if [[ -f "${BIN_DEST}.bak" ]]; then
+      install -m 0755 "${BIN_DEST}.bak" "${BIN_DEST}.tmp.$$" && mv -f "${BIN_DEST}.tmp.$$" "${BIN_DEST}" || ok=0
+    else echo "[safe-update] 二进制备份缺失，无法恢复" >&2; ok=0; fi
+  fi
+  if [[ "${TXN_BACKUP_CFG:-0}" == 1 ]]; then
+    if [[ -f "${CFG_DEST}.bak" ]]; then
+      install -m 0644 "${CFG_DEST}.bak" "${CFG_DEST}.tmp.$$" && mv -f "${CFG_DEST}.tmp.$$" "${CFG_DEST}" || ok=0
+    else echo "[safe-update] 配置备份缺失，无法恢复" >&2; ok=0; fi
+  fi
+  if (( ok )); then
+    if systemctl restart "${UNIT}"; then
+      sleep 3
+      hr_healthy "${CFG_DEST}" || { echo "[safe-update] 恢复后健康验证未通过（未知亦不算通过）" >&2; ok=0; }
+    else
+      echo "[safe-update] 恢复后重启失败" >&2; ok=0
+    fi
+  fi
+  if (( ok )); then
+    rm -f "${TXN_FILE}"
+    echo "[safe-update] 恢复完成并验证健康，事务记录已清除" >&2
+    exit 0
+  fi
+  echo "[safe-update] 恢复未确认有效，保留事务记录，请经救援 SSH 人工处理" >&2
+  exit 1
 fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -62,6 +83,10 @@ fi
 
 exec 9>"${LOCK_FILE}"
 flock -n 9 || { echo "已有 safe-update 在运行，退出" >&2; exit 1; }
+if [[ -f "${TXN_FILE}" ]]; then
+  echo "错误：存在上一次未完成的更新事务，先运行 safe-update.sh --recover 处理，拒绝覆盖良好备份" >&2
+  exit 1
+fi
 
 BACKUP_BIN=0; BACKUP_CFG=0; COMMITTED=0; MAINT_CREATED=0
 [[ -e "${MAINT_FLAG}" ]] || { touch "${MAINT_FLAG}"; MAINT_CREATED=1; }
@@ -102,7 +127,9 @@ trap cleanup EXIT
 [[ -n "${NEW_CFG}" && -f "${CFG_DEST}" ]] && { atomic_install "${CFG_DEST}" "${CFG_DEST}.bak" 0644; BACKUP_CFG=1; }
 
 mkdir -p "$(dirname "${TXN_FILE}")"
-printf 'TXN_BACKUP_BIN=%s\nTXN_BACKUP_CFG=%s\n' "${BACKUP_BIN}" "${BACKUP_CFG}" > "${TXN_FILE}"
+printf 'TXN_BACKUP_BIN=%s\nTXN_BACKUP_CFG=%s\n' "${BACKUP_BIN}" "${BACKUP_CFG}" > "${TXN_FILE}.tmp"
+mv -f "${TXN_FILE}.tmp" "${TXN_FILE}"
+sync
 [[ -n "${NEW_BIN}" ]] && atomic_install "${NEW_BIN}" "${BIN_DEST}" 0755
 [[ -n "${NEW_CFG}" ]] && atomic_install "${NEW_CFG}" "${CFG_DEST}" 0644
 

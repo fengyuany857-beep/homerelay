@@ -20,6 +20,13 @@ fi
 
 mkdir -p "${STATE_DIR}"
 
+# 与 safe-update 共用互斥锁：更新进行中巡检直接让路
+exec 8>"/run/ws1608-safe-update.lock"
+if ! flock -n 8; then
+  echo "[self-heal] safe-update in progress; skipping"
+  exit 0
+fi
+
 unit_installed() { systemctl list-unit-files "$1" >/dev/null 2>&1; }
 unit_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
 unit_active() { systemctl is-active --quiet "$1"; }
@@ -46,8 +53,13 @@ check_rescue
 unit_installed "homerelay-client.service" || exit 0
 unit_enabled "homerelay-client.service" || exit 0
 
-healthy=1
-hr_healthy "${CLIENT_TOML}" || healthy=0
+healthy=1; hrc=0
+hr_healthy "${CLIENT_TOML}" || hrc=$?
+if (( hrc == 2 )); then
+  echo "[self-heal] health UNKNOWN (no status_listen, ss unavailable/unparseable); not counting, not restarting. Enable status_listen in client.toml."
+  exit 0
+fi
+(( hrc == 0 )) || healthy=0
 
 if (( healthy )); then
   echo 0 > "${FAIL_FILE}"

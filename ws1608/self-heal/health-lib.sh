@@ -24,12 +24,12 @@ hr_status_healthy() { # client_toml; 返回 0 健康 / 1 不健康 / 2 未配置
   (( age <= HB_MAX_AGE ))
 }
 
-hr_ss_connected() { # client_toml; 解析不到时返回 0 不误杀
+hr_ss_connected() { # client_toml; 返回 0 已连接 / 1 未连接 / 2 无法判定(未知)
   local toml="${1:-/etc/homerelay/client.toml}" addr host port ip
-  command -v ss >/dev/null 2>&1 || return 0
-  [[ -r "${toml}" ]] || return 0
+  command -v ss >/dev/null 2>&1 || return 2
+  [[ -r "${toml}" ]] || return 2
   addr="$(hr_parse_toml_str "${toml}" server_addr)"
-  [[ -n "${addr}" && "${addr}" == *:* ]] || return 0
+  [[ -n "${addr}" && "${addr}" == *:* ]] || return 2
   host="${addr%:*}"; port="${addr##*:}"
   ip="$(getent ahostsv4 "${host}" 2>/dev/null | awk 'NR==1{print $1}')"
   [[ -n "${ip}" ]] || ip="${host}"
@@ -37,6 +37,8 @@ hr_ss_connected() { # client_toml; 解析不到时返回 0 不误杀
   [[ -n "$(ss -tnH state established dst "${ip}:${port}" 2>/dev/null)" ]]
 }
 
+# 返回 0 健康 / 1 不健康 / 2 未知（无 status 且 ss 无法判定）
+# 调用方纪律：巡检对未知只记录不重启；safe-update 对未知一律不提交。
 hr_healthy() { # [client_toml]
   local toml="${1:-/etc/homerelay/client.toml}" rc=0
   systemctl is-active --quiet homerelay-client.service || return 1
