@@ -1,0 +1,38 @@
+# HomeRelay 服务端示例配置（不包含任何真实密钥）
+# psk_file 仅为本地 PSK 文件路径占位，不是密钥内容；部署前请执行
+# `homerelay gen-psk > /etc/homerelay/psk` 生成随机 32 字节（64 位十六进制）PSK，
+# 并设置 chmod 0600（或 root:homerelay + 0640）。切勿使用示例/测试占位值作为生产密钥。
+
+# 公网隧道监听端口（本地测试时请改为 "127.0.0.1:7000"）
+tunnel_listen = "0.0.0.0:7000"
+
+# 默认仅绑定回环地址供本机应用使用
+socks5_listen = "127.0.0.1:1080"
+
+# 严禁在未开启 socks5_auth 的情况下绑定非回环 SOCKS5 地址
+allow_non_loopback_socks5 = false
+
+# 多用户云主机或受控非回环场景可取消注释并配置随机密码文件（chmod 600）：
+# [socks5_auth]
+# username = "homerelay"
+# password_file = "/etc/homerelay/socks5_pass"
+
+psk_file = "/etc/homerelay/psk"
+
+worker_threads = 2
+max_business_streams = 16
+relay_buffer_bytes = 8192
+# yamux 0.13 要求 >= 256 KiB * (16 + 1) = 4,456,448 B；5 MiB 为安全上限
+yamux_recv_window_cap = 5242880
+
+heartbeat_interval_secs = 15
+heartbeat_timeout_secs = 10
+handshake_timeout_secs = 10
+socks5_timeout_secs = 15
+stream_open_timeout_secs = 10
+max_unauth_conns = 8
+
+# 可选只读状态端点（默认禁用；如启用必须为回环地址）
+# status_listen = "127.0.0.1:17080"
+
+log_level = "info"

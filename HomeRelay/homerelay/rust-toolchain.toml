@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = ["armv7-unknown-linux-musleabihf", "x86_64-unknown-linux-musl"]

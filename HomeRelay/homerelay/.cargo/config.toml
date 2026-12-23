@@ -1,0 +1,17 @@
+# 优先使用 rust-lld 与 Rust 自带 musl 目标库进行静态交叉链接。
+# 不强制 target-cpu=native，避免 x86 编译标志污染 ARMv7 构建。
+# 若宿主机 Rust 版本较旧且未内置 musl 自包含链接，可参考 README.md 中的排查步骤。
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-s",
+]
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-s",
+]

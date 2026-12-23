@@ -1,0 +1,32 @@
+[Unit]
+Description=HomeRelay Reverse-Tunnel Proxy Client (WS1608)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=homerelay
+Group=homerelay
+ExecStart=/usr/local/bin/homerelay client --config /etc/homerelay/client.toml
+Restart=always
+RestartSec=3
+
+# 最小权限加固：仅通过目标 sysfs 路径受控写 LED，避免授予 root
+# 若需控制 LED，请参考 README.md 中的 /etc/tmpfiles.d/homerelay-leds.conf 赋权给 homerelay 组
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/homerelay
+ReadWritePaths=-/sys/class/leds/onecloud:red:alive/brightness -/sys/class/leds/onecloud:blue:alive/brightness -/sys/class/leds/onecloud:green:alive/brightness
+CapabilityBoundingSet=
+AmbientCapabilities=
+# 针对 WS1608 1GB RAM 的安全内存上限护栏
+MemoryMax=32M
+TasksMax=32
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

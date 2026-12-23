@@ -1,0 +1,80 @@
+[package]
+name = "homerelay"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Minimal personal reverse-tunnel SOCKS5 proxy for embedded Linux (WS1608) and cloud hosts"
+
+[[bin]]
+name = "homerelay"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.51", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+    "sync",
+    "macros",
+    "signal",
+    "fs",
+] }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "use-curve25519",
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-getrandom",
+] }
+yamux = "0.13"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+getrandom = "0.3"
+zeroize = { version = "1.8", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1.51", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+    "sync",
+    "macros",
+    "signal",
+    "fs",
+    "test-util",
+] }
+
+# 基线体积优先 release profile（WS1608 8GB eMMC / 1GB RAM）
+# 可通过 `--profile release-fast` 与全局 opt-level = 3 进行基准对比
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# 针对无硬件加密加速的 Cortex-A5 (ARMv7)：仅对热点 AEAD/Noise crate 启用 opt-level = 3，
+# 在几乎不增加二进制体积的前提下保留软加密循环展开与内联性能。
+[profile.release.package.snow]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release-fast]
+inherits = "release"
+opt-level = 3

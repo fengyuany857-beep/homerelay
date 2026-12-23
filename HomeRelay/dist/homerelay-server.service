@@ -1,0 +1,29 @@
+[Unit]
+Description=HomeRelay Reverse-Tunnel Proxy Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=homerelay
+Group=homerelay
+ExecStart=/usr/local/bin/homerelay server --config /etc/homerelay/server.toml
+Restart=always
+RestartSec=3
+
+# 最小权限加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/homerelay
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=128M
+TasksMax=64
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
