@@ -1,4 +1,5 @@
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -7,12 +8,14 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
 use homerelay::config::parse_psk_hex;
 use homerelay::crypto::{client_handshake, server_handshake, ReplayCache};
 use homerelay::io_adapter::NoiseFramedStream;
+use homerelay::led::{LedController, LedMode};
 use homerelay::metrics::Metrics;
 use homerelay::relay::relay_bidirectional;
 
@@ -963,4 +966,241 @@ async fn hr_opt_03b_normal_completion_and_shared_metrics_are_exact() {
         assert_eq!(json_u64(&metrics, "bytes_up"), 610);
         assert_eq!(json_u64(&metrics, "bytes_down"), 810);
     }
+}
+
+fn fake_led_name(color: &str) -> &'static str {
+    match color {
+        "red" => "onecloud:red:alive",
+        "blue" => "onecloud:blue:alive",
+        "green" => "onecloud:green:alive",
+        other => panic!("unknown led color {other}"),
+    }
+}
+
+fn make_fake_led_root(tag: &str) -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "homerelay-opt03c-{}-{}-{}",
+        std::process::id(),
+        tag,
+        seq
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    for color in ["red", "blue", "green"] {
+        let dir = root.join(fake_led_name(color));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("brightness"), "0\n").unwrap();
+    }
+    root
+}
+
+fn read_brightness(root: &Path, color: &str) -> String {
+    std::fs::read_to_string(root.join(fake_led_name(color)).join("brightness"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+async fn spawn_led_relay(
+    led: Arc<LedController>,
+) -> (
+    DuplexStream,
+    tokio::task::JoinHandle<io::Result<(u64, u64)>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (a_relay, app) = tokio::io::duplex(4096);
+    let (b_relay, mut remote) = tokio::io::duplex(4096);
+    let relay = tokio::spawn(relay_bidirectional(
+        a_relay,
+        b_relay,
+        1024,
+        Metrics::new(),
+        Some(led),
+    ));
+    let remote_task = tokio::spawn(async move {
+        loop {
+            let mut buf = [0u8; 8];
+            match remote.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if remote.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (app, relay, remote_task)
+}
+
+async fn led_echo_round(app: &mut DuplexStream, byte: u8) {
+    let data = [byte; 8];
+    app.write_all(&data).await.unwrap();
+    let mut got = [0u8; 8];
+    timeout(Duration::from_secs(1), app.read_exact(&mut got))
+        .await
+        .expect("LED traffic roundtrip timed out")
+        .expect("LED traffic roundtrip read failed");
+    assert_eq!(got, data);
+}
+
+/// C-原失败例：连续低速率流量跨越 > 1500 ms 窗口时，绿灯不得因 64 KiB 阈值未达而熄灭；
+/// 停止流量后真实空闲必须按窗口熄灭绿灯。
+#[tokio::test]
+async fn hr_opt_03c_continuous_low_rate_traffic_keeps_green_on_until_idle() {
+    let root = make_fake_led_root("lowrate");
+    let led = LedController::new(&root, true);
+    led.set_mode(LedMode::Ready);
+    led.apply_once();
+    assert_eq!(read_brightness(&root, "blue"), "1");
+    assert_eq!(read_brightness(&root, "green"), "0");
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let led_task = tokio::spawn({
+        let l = led.clone();
+        async move { l.run(sd_rx).await }
+    });
+    let (mut app, relay, remote_task) = spawn_led_relay(led.clone()).await;
+
+    let start = tokio::time::Instant::now();
+    let mut checked_during = false;
+    let mut round = 0u8;
+    while start.elapsed() < Duration::from_millis(3200) {
+        round = round.wrapping_add(1);
+        led_echo_round(&mut app, round).await;
+        if !checked_during && start.elapsed() >= Duration::from_millis(2700) {
+            assert_eq!(
+                read_brightness(&root, "green"),
+                "1",
+                "continuous low-rate traffic wrongly appeared idle after {}ms",
+                start.elapsed().as_millis()
+            );
+            checked_during = true;
+        }
+        sleep(Duration::from_millis(180)).await;
+    }
+    assert!(checked_during, "did not sample during traffic window");
+
+    // 停止流量，保持 Ready，等待真实空闲超过 LED 窗口与采样周期。
+    drop(app);
+    relay.abort();
+    let _ = relay.await;
+    remote_task.abort();
+    let _ = remote_task.await;
+    sleep(Duration::from_millis(2300)).await;
+    assert_eq!(
+        read_brightness(&root, "green"),
+        "0",
+        "genuine inactivity must turn green LED off"
+    );
+
+    let _ = sd_tx.send(true);
+    let _ = timeout(Duration::from_secs(1), led_task).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// C-绕过例：跨多个重叠/重连 relay 会话的持续低速流量，仍不得在任一旧会话停止发光后误判空闲。
+#[tokio::test]
+async fn hr_opt_03c_overlapping_reconnected_low_rate_traffic_keeps_green_on() {
+    let root = make_fake_led_root("overlap");
+    let led = LedController::new(&root, true);
+    led.set_mode(LedMode::Ready);
+    led.apply_once();
+    assert_eq!(read_brightness(&root, "green"), "0");
+
+    let start = tokio::time::Instant::now();
+    let (mut app1, relay1, remote1) = spawn_led_relay(led.clone()).await;
+    while start.elapsed() < Duration::from_millis(850) {
+        led_echo_round(&mut app1, 1).await;
+        sleep(Duration::from_millis(150)).await;
+    }
+    drop(app1);
+    relay1.abort();
+    let _ = relay1.await;
+    remote1.abort();
+    let _ = remote1.await;
+
+    // 新 relay 会话接续低速流量；旧会话的首次活动标记会在一段时间后过期，
+    // 若 LED 仍与 64 KiB 阈值耦合则绿灯会错误熄灭。
+    let (mut app2, relay2, remote2) = spawn_led_relay(led.clone()).await;
+    let mut checked = false;
+    while start.elapsed() < Duration::from_millis(2800) {
+        led_echo_round(&mut app2, 2).await;
+        if !checked && start.elapsed() >= Duration::from_millis(2600) {
+            led.apply_once();
+            assert_eq!(
+                read_brightness(&root, "green"),
+                "1",
+                "overlapping low-rate relay traffic appeared idle after {}ms",
+                start.elapsed().as_millis()
+            );
+            checked = true;
+        }
+        sleep(Duration::from_millis(150)).await;
+    }
+    assert!(checked, "did not sample overlapping traffic window");
+
+    drop(app2);
+    relay2.abort();
+    let _ = relay2.await;
+    remote2.abort();
+    let _ = remote2.await;
+    sleep(Duration::from_millis(1800)).await;
+    led.apply_once();
+    assert_eq!(read_brightness(&root, "green"), "0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// C-合法对照：LED 空闲窗口、Offline/Ready 反复切换与活动标记节流不产生重复 sysfs 写入。
+#[tokio::test]
+async fn hr_opt_03c_idle_window_reconnect_cycles_and_no_redundant_led_writes() {
+    let root = make_fake_led_root("cycles");
+    let led = LedController::new(&root, true);
+    led.set_mode(LedMode::Ready);
+    led.apply_once();
+    assert_eq!(read_brightness(&root, "blue"), "1");
+    assert_eq!(read_brightness(&root, "green"), "0");
+
+    led.mark_activity();
+    led.apply_once();
+    assert_eq!(read_brightness(&root, "green"), "1");
+    let green_path = root.join(fake_led_name("green")).join("brightness");
+    let before = std::fs::metadata(&green_path).unwrap().modified().unwrap();
+    for _ in 0..200 {
+        led.mark_activity();
+    }
+    led.apply_once();
+    assert_eq!(read_brightness(&root, "green"), "1");
+    let after = std::fs::metadata(&green_path).unwrap().modified().unwrap();
+    assert_eq!(
+        before, after,
+        "already-lit green LED must not be rewritten per activity update"
+    );
+
+    for _ in 0..3 {
+        led.set_mode(LedMode::Offline);
+        led.apply_once();
+        assert_eq!(read_brightness(&root, "red"), "1");
+        assert_eq!(read_brightness(&root, "blue"), "0");
+        assert_eq!(read_brightness(&root, "green"), "0");
+
+        led.set_mode(LedMode::Ready);
+        led.apply_once();
+        assert_eq!(read_brightness(&root, "red"), "0");
+        assert_eq!(read_brightness(&root, "blue"), "1");
+
+        led.mark_activity();
+        led.apply_once();
+        assert_eq!(read_brightness(&root, "green"), "1");
+    }
+
+    sleep(Duration::from_millis(1800)).await;
+    led.apply_once();
+    assert_eq!(
+        read_brightness(&root, "green"),
+        "0",
+        "inactivity window must expire without new traffic"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

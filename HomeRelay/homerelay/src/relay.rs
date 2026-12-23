@@ -17,15 +17,17 @@ pub const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 /// 单个方向的本地字节计数：只在写入端实际接受字节后累计，Drop 时兜底提交。
 struct DirectionAccounting {
     metrics: Arc<Metrics>,
+    led: Option<Arc<LedController>>,
     up: bool,
     pending: u64,
     total: u64,
 }
 
 impl DirectionAccounting {
-    fn new(metrics: Arc<Metrics>, up: bool) -> Self {
+    fn new(metrics: Arc<Metrics>, led: Option<Arc<LedController>>, up: bool) -> Self {
         Self {
             metrics,
+            led,
             up,
             pending: 0,
             total: 0,
@@ -38,6 +40,11 @@ impl DirectionAccounting {
         }
         self.pending = self.pending.saturating_add(n);
         self.total = self.total.saturating_add(n);
+        if let Some(ref l) = self.led {
+            // 与 64 KiB 统计阈值完全解耦：任何成功转发的流量都会轻量刷新活动时间戳
+            // （LedController 内部限频，sysfs 仅在亮灭状态变化时写入）。
+            l.mark_activity();
+        }
     }
 
     fn pending(&self) -> u64 {
@@ -147,7 +154,6 @@ async fn relay_direction<R, W>(
     mut writer: W,
     buf_size: usize,
     mut acct: DirectionAccounting,
-    led: Option<Arc<LedController>>,
 ) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -156,18 +162,10 @@ where
     let mut buf = vec![0u8; buf_size];
     let publish_timer = tokio::time::sleep(STATS_PUBLISH_INTERVAL);
     tokio::pin!(publish_timer);
-    // 保留既有 LED 触发语义（HR-OPT-03C 将解耦 LED 活动更新）。
-    let mut led_pending = 0u64;
-    let mut led_marked_first = false;
 
     loop {
         let n = read_with_publish(&mut reader, &mut buf, &mut acct, &mut publish_timer).await?;
         if n == 0 {
-            if led_pending > 0 {
-                if let Some(ref l) = led {
-                    l.mark_activity();
-                }
-            }
             acct.publish();
             publish_timer.as_mut().reset(next_publish_deadline());
             flush_with_publish(&mut writer, &mut acct, &mut publish_timer).await?;
@@ -191,14 +189,6 @@ where
                 acct.publish();
                 publish_timer.as_mut().reset(next_publish_deadline());
             }
-            led_pending += m as u64;
-            if !led_marked_first || led_pending >= STATS_FLUSH_THRESHOLD {
-                if let Some(ref l) = led {
-                    l.mark_activity();
-                }
-                led_pending = 0;
-                led_marked_first = true;
-            }
         }
         flush_with_publish(&mut writer, &mut acct, &mut publish_timer).await?;
     }
@@ -214,6 +204,7 @@ where
 /// - `bytes_up` / `bytes_down` 统计写入端实际接受的明文负载字节（部分写按实际接受字节累计，
 ///   同一字节只计一次）；达到 64 KiB 阈值、距上次发布超过 `STATS_PUBLISH_INTERVAL`、流结束、
 ///   出错或 Future 被取消/丢弃时提交，低速率长连接不会无限期隐藏流量。
+/// - LED 活动在每次成功转发字节时独立限频刷新，与 64 KiB 统计阈值解耦；空闲 1500 ms 后熄灭。
 /// - 任一方向返回错误时立即取消另一方向，避免单向错误拖死整个 relay；正常 EOF 半关闭时
 ///   另一方向可继续完成响应传输。
 ///
@@ -234,7 +225,7 @@ where
 
     let m_up = metrics.clone();
     let l_up = led.clone();
-    let a_to_b = relay_direction(ar, bw, buf_size, DirectionAccounting::new(m_up, true), l_up);
+    let a_to_b = relay_direction(ar, bw, buf_size, DirectionAccounting::new(m_up, l_up, true));
 
     let m_dn = metrics;
     let l_dn = led;
@@ -242,8 +233,7 @@ where
         br,
         aw,
         buf_size,
-        DirectionAccounting::new(m_dn, false),
-        l_dn,
+        DirectionAccounting::new(m_dn, l_dn, false),
     );
 
     tokio::pin!(a_to_b);

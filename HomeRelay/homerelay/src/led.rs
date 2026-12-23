@@ -13,6 +13,9 @@ const GREEN_LED: &str = "onecloud:green:alive/brightness";
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// 最近有流量活动后保持绿灯点亮的窗口。
 const ACTIVITY_WINDOW_MS: u64 = 1500;
+/// 热路径活动时间戳的最小刷新间隔：在 1500 ms 窗口内留出充足余量，
+/// 同时避免高吞吐/小包场景对共享原子计数器的过度争用。
+const ACTIVITY_REFRESH_INTERVAL_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -107,10 +110,28 @@ impl LedController {
         self.mode.store(mode as u8, Ordering::Relaxed);
     }
 
-    /// 热路径仅做一次原子时间戳写入，不涉及任何文件 I/O。
+    /// 标记有流量活动（轻量、限频，不做任何文件 I/O）。
+    ///
+    /// 距上次时间戳刷新不足 `ACTIVITY_REFRESH_INTERVAL_MS` 时直接返回，
+    /// 因此持续低速流量可在 1500 ms 窗口内稳定保持绿灯，而不会产生逐包原子写。
     pub fn mark_activity(&self) {
-        let ms = self.epoch.elapsed().as_millis() as u64;
-        self.last_activity_ms.store(ms.max(1), Ordering::Relaxed);
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let target = now_ms.max(1);
+        let mut cur = self.last_activity_ms.load(Ordering::Relaxed);
+        loop {
+            if cur != 0 && now_ms.saturating_sub(cur) < ACTIVITY_REFRESH_INTERVAL_MS {
+                return;
+            }
+            match self.last_activity_ms.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// 立即刷新一次 LED 状态（便于测试或状态切换时快速反映）。
