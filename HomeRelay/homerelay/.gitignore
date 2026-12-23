@@ -1,2 +1,3 @@
 target/
 *.pdb
+scripts/__pycache__/
