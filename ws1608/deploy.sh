@@ -85,7 +85,8 @@ EOF
 
   if [[ ! -f /etc/homerelay/client.toml ]]; then
     install -m 0644 "${CFG_SRC}" /etc/homerelay/client.toml
-    echo "[deploy] 已写入模板 /etc/homerelay/client.toml，请填入实际 server_addr 后再启动。"
+    sed -i 's|^# status_listen = "127.0.0.1:17081"|status_listen = "127.0.0.1:17081"|' /etc/homerelay/client.toml
+    echo "[deploy] 已写入模板 /etc/homerelay/client.toml（已启用回环 status_listen 供健康检查），请填入实际 server_addr 后再启动。"
   else
     echo "[deploy] 保留现有 /etc/homerelay/client.toml（不覆盖）。"
   fi
@@ -109,14 +110,9 @@ if (( DO_RESCUE )); then
     install -m 0644 "${SCRIPT_DIR}/rescue-ssh/ws1608-rescue-ssh.service" "${UNIT_DST}"
     echo "[deploy] 已安装 ${UNIT_DST}，请将 SERVER_HOST 替换为云主机地址并按 rescue-ssh/README.md 配好密钥。"
   else
-    # 更新模板但保留已填的云主机地址
-    cur_host="$(grep -oE 'tunnel-ssh@[^[:space:]\\]+' "${UNIT_DST}" | head -1 | cut -d@ -f2)"
-    if [[ -n "${cur_host}" && "${cur_host}" != "SERVER_HOST" ]]; then
-      sed "s/SERVER_HOST/${cur_host}/g" "${SCRIPT_DIR}/rescue-ssh/ws1608-rescue-ssh.service" > "${UNIT_DST}.tmp"
-      install -m 0644 "${UNIT_DST}.tmp" "${UNIT_DST}"; rm -f "${UNIT_DST}.tmp"
-      echo "[deploy] 已更新 ${UNIT_DST} 模板（保留云主机地址 ${cur_host}）。"
-    else
-      echo "[deploy] 保留现有 ${UNIT_DST}（尚未填云主机地址，不覆盖）。"
+    # 救援通道保护：已有 unit 永不静默修改（可能含自定义端口/密钥路径）
+    if ! cmp -s "${SCRIPT_DIR}/rescue-ssh/ws1608-rescue-ssh.service" "${UNIT_DST}"; then
+      echo "[deploy] 注意：现有 ${UNIT_DST} 与模板不同，已保留不动。如需更新请人工核对后修改。"
     fi
   fi
   systemctl daemon-reload
@@ -132,6 +128,9 @@ if (( DO_SELF_HEAL )); then
   mkdir -p /usr/local/lib/ws1608
   install -m 0755 "${SCRIPT_DIR}/self-heal/homerelay-healthcheck.sh" /usr/local/lib/ws1608/homerelay-healthcheck.sh
   install -m 0755 "${SCRIPT_DIR}/self-heal/safe-update.sh" /usr/local/lib/ws1608/safe-update.sh
+  install -m 0644 "${SCRIPT_DIR}/self-heal/health-lib.sh" /usr/local/lib/ws1608/health-lib.sh
+  install -m 0644 "${SCRIPT_DIR}/self-heal/ws1608-update-recover.service" /etc/systemd/system/ws1608-update-recover.service
+  systemctl enable ws1608-update-recover.service >/dev/null 2>&1 || true
   install -m 0644 "${SCRIPT_DIR}/self-heal/homerelay-healthcheck.service" /etc/systemd/system/homerelay-healthcheck.service
   install -m 0644 "${SCRIPT_DIR}/self-heal/homerelay-healthcheck.timer" /etc/systemd/system/homerelay-healthcheck.timer
   systemctl daemon-reload

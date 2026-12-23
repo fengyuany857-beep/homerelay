@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover unfinished HomeRelay safe-update transaction
+After=network-online.target
+Before=homerelay-healthcheck.timer
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ws1608/safe-update.sh --recover
+MemoryMax=16M
+
+[Install]
+WantedBy=multi-user.target

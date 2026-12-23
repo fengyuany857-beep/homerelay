@@ -39,6 +39,8 @@ sudo /usr/local/lib/ws1608/safe-update.sh --bin /tmp/homerelay-linux-armv7-musl
 - `ws1608-rescue-ssh.service` 使用独立无特权账号 `ws1608-rescue`，云端仅绑 `127.0.0.1:2222`，且**完全不依赖 HomeRelay**。
 - `deploy.sh` 默认**不会**自动启用 `volatile-journald.conf`，只有显式传入 `--with-volatile-journal` 时才会修改全局 journald。
 - 所有脚本均不含任何真实密钥、IP 或密码。
-- HomeRelay 无 HTTP status 端点；健康判定用 unit 状态 + 到 server_addr 的已建立 TCP 连接（ss），不假设 READY 接口。
+- 健康判定主信号是回环 /status（client.toml 启用 status_listen = "127.0.0.1:17081"，deploy 新装时自动启用）：state=READY 且心跳新鲜；未配置时退化为 active + ss 连接。巡检与 safe-update 共用 self-heal/health-lib.sh。
+- safe-update 事务记录在 /var/lib/ws1608/update-txn，断电后由 ws1608-update-recover.service 开机自动回滚未完成事务。
+- 已有救援 SSH unit 永不被 deploy 静默修改。
 - 维护模式：`touch /run/ws1608-maintenance`（重启失效）或 `/etc/ws1608/maintenance`（持久）时巡检跳过干预；safe-update 运行期间自动设置前者。
 - deploy.sh 只做首次安装：已有不同版本二进制时拒绝覆盖，升级一律走 safe-update.sh。
