@@ -23,10 +23,9 @@ HomeRelay 是为 Xunlei OneCloud WS1608（Amlogic S805 / ARMv7-A / 1 GB RAM）�
 
 ## 2. 在构建机上编译双架构静态二进制
 
-工具链由仓库内 `homerelay/rust-toolchain.toml` 钉定为 Rust `1.100.1`（`profile = "minimal"`，目标含 `armv7-unknown-linux-musleabihf` 与 `x86_64-unknown-linux-musl`），依赖由 `homerelay/Cargo.lock`（SHA256 `4a21bb0ce37979954c70910bbf6ebd9c7336201e1a39a4d7bd494a3e846098c6`）锁定。无需修改系统配置，可将 `rustup`/`cargo` 安装在用户目录。
+工具链由仓库内 `rust-toolchain.toml` 钉定为 Rust `1.100.1`（`profile = "minimal"`，目标含 `armv7-unknown-linux-musleabihf` 与 `x86_64-unknown-linux-musl`），依赖由 `Cargo.lock`（SHA256 `4a21bb0ce37979954c70910bbf6ebd9c7336201e1a39a4d7bd494a3e846098c6`）锁定。无需修改系统配置，可将 `rustup`/`cargo` 安装在用户目录。
 
 ```bash
-cd homerelay
 export CARGO_NET_OFFLINE=true                 # 可复现的离线 `--locked` 构建
 export CARGO_TARGET_DIR=/path/to/target       # 可选：独立构建输出目录（脚本已支持）
 bash scripts/build-and-verify.sh
