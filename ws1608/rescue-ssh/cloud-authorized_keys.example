@@ -1,0 +1,3 @@
+# 将玩客云生成的 /etc/ws1608/rescue_ed25519.pub 内容追加到云端 /home/tunnel-ssh/.ssh/authorized_keys。
+# 必须保留全部限制选项：permitlisten 只允许 -R 监听回环 2222；permitopen 指向无用端口，等于禁止 -L 本地转发跳进云端内网；restrict 禁 shell/pty/agent。
+restrict,port-forwarding,permitlisten="127.0.0.1:2222",permitopen="127.0.0.1:1" ssh-ed25519 REPLACE_WITH_WS1608_RESCUE_PUBLIC_KEY ws1608-rescue

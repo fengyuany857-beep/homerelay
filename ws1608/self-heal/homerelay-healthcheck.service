@@ -1,0 +1,10 @@
+[Unit]
+Description=WS1608 HomeRelay & Rescue SSH Health Check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ws1608/homerelay-healthcheck.sh
+RuntimeDirectory=ws1608-healthcheck
+# oneshot 退出后保留 /run 下的连续失败计数，否则计数每轮清零、永远达不到阈值
+RuntimeDirectoryPreserve=yes
+MemoryMax=16M

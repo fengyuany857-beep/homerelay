@@ -1,0 +1,37 @@
+[Unit]
+Description=WS1608 Independent Rescue Reverse SSH Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ws1608-rescue
+Group=ws1608-rescue
+# 注意：将 SERVER_HOST 替换为你的云服务器公网 IP 或域名；
+# 私钥路径 /etc/ws1608/rescue_ed25519 须 chmod 600 且归属 ws1608-rescue。
+ExecStart=/usr/bin/ssh -NT \
+  -o BatchMode=yes \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/etc/ws1608/known_hosts \
+  -i /etc/ws1608/rescue_ed25519 \
+  -R 127.0.0.1:2222:127.0.0.1:22 \
+  tunnel-ssh@SERVER_HOST
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/ws1608
+MemoryMax=16M
+TasksMax=8
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
