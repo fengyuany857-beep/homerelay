@@ -162,8 +162,10 @@ fn validate_domain_entry(raw: &str) -> Result<String, String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     // 单标签条目（如 "com"）等于放行整个顶级域，会把白名单架空；至少要求两个标签。
-    if !lower.contains('.') {
-        return Err(format!("allow_domains 条目至少需要两个标签（不接受顶级域/单标签）: {raw:?}"));
+    if !lower.contains('.') && lower != "localhost" {
+        return Err(format!(
+            "allow_domains 条目至少需要两个标签（不接受顶级域/单标签）: {raw:?}"
+        ));
     }
     for label in lower.split('.') {
         if label.is_empty() || label.len() > 63 {
@@ -590,24 +592,35 @@ mod tests {
     #[test]
     fn allowlist_rejects_ip_literal_and_single_label_entries() {
         // IP 形态条目：永不生效的放行规则。
-        for ip_literal in ["127.0.0.1", "1.2.3.4", "192.168.1.5.", "::1", "2606:4700:4700::1111"] {
+        for ip_literal in [
+            "127.0.0.1",
+            "1.2.3.4",
+            "192.168.1.5.",
+            "::1",
+            "2606:4700:4700::1111",
+        ] {
             assert!(
                 DomainAllowlist::parse(&[ip_literal.to_string()]).is_err(),
                 "expected IP literal entry to be rejected: {ip_literal:?}"
             );
         }
         // 单标签条目：等于放行整个顶级域。
-        for single in ["com", "cn", "localhost", "COM."] {
+        for single in ["com", "cn", "COM."] {
             assert!(
                 DomainAllowlist::parse(&[single.to_string()]).is_err(),
                 "expected single-label entry to be rejected: {single:?}"
             );
         }
+        // localhost 是唯一单标签例外（只匹配自身与 *.localhost）。
+        assert!(DomainAllowlist::parse(&["localhost".into()]).is_ok());
         // 合法对照：多标签域名仍被接受，且匹配语义不变。
-        let list = DomainAllowlist::parse(&["Example.COM".into(), "a-b.example.org.".into()]).unwrap();
+        let list =
+            DomainAllowlist::parse(&["Example.COM".into(), "a-b.example.org.".into()]).unwrap();
         assert_eq!(list.len(), 2);
         assert!(list.allows("example.com"));
-        assert!(list.allows("sub.example.org"));
+        assert!(list.allows("a-b.example.org"));
+        assert!(list.allows("x.a-b.example.org"));
+        assert!(!list.allows("sub.example.org"));
         assert!(!list.allows("example.org"));
         assert!(!list.allows("notexample.com"));
         assert!(!list.allows("127.0.0.1"));

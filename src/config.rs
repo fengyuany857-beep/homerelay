@@ -592,8 +592,12 @@ mod tests {
                 let cfg: ServerConfig = toml::from_str(&format!("{base}{key} = {v}\n")).unwrap();
                 assert!(cfg.validate().is_err(), "expected rejection: {key} = {v}");
             }
-            let cfg: ServerConfig = toml::from_str(&format!("{base}{key} = {MAX_TIMEOUT_SECS}\n")).unwrap();
-            assert!(cfg.validate().is_ok(), "expected acceptance: {key} = {MAX_TIMEOUT_SECS}");
+            let cfg: ServerConfig =
+                toml::from_str(&format!("{base}{key} = {MAX_TIMEOUT_SECS}\n")).unwrap();
+            assert!(
+                cfg.validate().is_ok(),
+                "expected acceptance: {key} = {MAX_TIMEOUT_SECS}"
+            );
         }
     }
 
