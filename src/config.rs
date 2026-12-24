@@ -26,6 +26,9 @@ pub const DEFAULT_LED_ROOT: &str = "/sys/class/leds";
 /// 限速配置的显式上限，拒绝明显异常/溢出的值（0 始终表示禁用）。
 pub const MAX_NEW_CONNECTIONS_PER_MINUTE_LIMIT: u64 = 1_000_000_000;
 pub const MAX_BYTES_PER_SECOND_LIMIT: u64 = 1_000_000_000_000;
+/// 各类超时/心跳参数的显式上限（秒）。过大的值会让会话循环里的
+/// `Instant + Duration` 加法溢出（release 下 panic=abort），或让看门狗窗口形同虚设。
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone)]
 pub enum ConfigError {
@@ -267,6 +270,16 @@ impl ServerConfig {
             self.heartbeat_timeout_secs,
             self.handshake_timeout_secs,
         )?;
+        if !in_timeout_range(self.socks5_timeout_secs) {
+            return Err(ConfigError::Invalid(format!(
+                "socks5_timeout_secs 须在 1..={MAX_TIMEOUT_SECS}"
+            )));
+        }
+        if !in_timeout_range(self.stream_open_timeout_secs) {
+            return Err(ConfigError::Invalid(format!(
+                "stream_open_timeout_secs 须在 1..={MAX_TIMEOUT_SECS}"
+            )));
+        }
         if self.max_unauth_conns == 0 || self.max_unauth_conns > 64 {
             return Err(ConfigError::Invalid("max_unauth_conns 须在 1..=64".into()));
         }
@@ -319,6 +332,16 @@ impl ClientConfig {
         }
         if self.max_dns_jobs == 0 || self.max_dns_jobs > 64 {
             return Err(ConfigError::Invalid("max_dns_jobs 须在 1..=64".into()));
+        }
+        if !in_timeout_range(self.dns_timeout_secs) {
+            return Err(ConfigError::Invalid(format!(
+                "dns_timeout_secs 须在 1..={MAX_TIMEOUT_SECS}"
+            )));
+        }
+        if !in_timeout_range(self.connect_timeout_secs) {
+            return Err(ConfigError::Invalid(format!(
+                "connect_timeout_secs 须在 1..={MAX_TIMEOUT_SECS}"
+            )));
         }
         crate::policy::DomainAllowlist::parse(&self.allow_domains).map_err(ConfigError::Invalid)?;
         if self.max_new_connections_per_minute > MAX_NEW_CONNECTIONS_PER_MINUTE_LIMIT {
@@ -401,10 +424,22 @@ fn validate_common(
             "yamux_recv_window_cap ({yamux_recv_window_cap}) 小于 yamux 最小要求 {yamux_min} (256 KiB * {total_streams})"
         )));
     }
-    if heartbeat_interval_secs == 0 || heartbeat_timeout_secs == 0 || handshake_timeout_secs == 0 {
-        return Err(ConfigError::Invalid("心跳与握手超时必须大于 0".into()));
+    for (name, v) in [
+        ("heartbeat_interval_secs", heartbeat_interval_secs),
+        ("heartbeat_timeout_secs", heartbeat_timeout_secs),
+        ("handshake_timeout_secs", handshake_timeout_secs),
+    ] {
+        if !in_timeout_range(v) {
+            return Err(ConfigError::Invalid(format!(
+                "{name} 须在 1..={MAX_TIMEOUT_SECS} 秒"
+            )));
+        }
     }
     Ok(())
+}
+
+fn in_timeout_range(v: u64) -> bool {
+    (1..=MAX_TIMEOUT_SECS).contains(&v)
 }
 
 /// 读取并严格校验 32 字节 PSK 文件（支持 64 位 hex 字符串，允许首尾空白/换行）。
@@ -512,6 +547,53 @@ mod tests {
         ] {
             let res = parse_client(&format!("allow_domains = [{bad}]\n"));
             assert!(res.is_err(), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn timeout_params_out_of_range_rejected() {
+        for key in [
+            "heartbeat_interval_secs",
+            "heartbeat_timeout_secs",
+            "handshake_timeout_secs",
+            "dns_timeout_secs",
+            "connect_timeout_secs",
+        ] {
+            for v in [0u64, MAX_TIMEOUT_SECS + 1, u64::MAX] {
+                assert!(
+                    parse_client(&format!("{key} = {v}\n")).is_err(),
+                    "expected rejection: {key} = {v}"
+                );
+            }
+        }
+        // 上限本身（含多个参数同为上限，liveness = interval + timeout = 2*上限）仍被接受。
+        for key in [
+            "heartbeat_interval_secs",
+            "heartbeat_timeout_secs",
+            "handshake_timeout_secs",
+            "dns_timeout_secs",
+            "connect_timeout_secs",
+        ] {
+            assert!(parse_client(&format!("{key} = {MAX_TIMEOUT_SECS}\n")).is_ok());
+        }
+    }
+
+    #[test]
+    fn server_timeout_params_out_of_range_rejected() {
+        let base = "tunnel_listen = \"127.0.0.1:7000\"\npsk_file = \"/dev/null\"\n";
+        for key in [
+            "heartbeat_interval_secs",
+            "heartbeat_timeout_secs",
+            "handshake_timeout_secs",
+            "socks5_timeout_secs",
+            "stream_open_timeout_secs",
+        ] {
+            for v in [0u64, MAX_TIMEOUT_SECS + 1] {
+                let cfg: ServerConfig = toml::from_str(&format!("{base}{key} = {v}\n")).unwrap();
+                assert!(cfg.validate().is_err(), "expected rejection: {key} = {v}");
+            }
+            let cfg: ServerConfig = toml::from_str(&format!("{base}{key} = {MAX_TIMEOUT_SECS}\n")).unwrap();
+            assert!(cfg.validate().is_ok(), "expected acceptance: {key} = {MAX_TIMEOUT_SECS}");
         }
     }
 

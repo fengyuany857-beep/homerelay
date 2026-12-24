@@ -114,6 +114,10 @@ impl DomainAllowlist {
         self.entries.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// 白名单为空时全部放行；启用时 IP 字面量一律拒绝。
     pub fn allows(&self, host: &str) -> bool {
         if self.entries.is_empty() {
@@ -148,10 +152,19 @@ fn validate_domain_entry(raw: &str) -> Result<String, String> {
         return Err(format!("allow_domains 条目仅支持 ASCII 域名: {raw:?}"));
     }
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+    // IP 形态条目（IPv4/IPv6 字面量）在启用白名单后永远匹配不到任何目标
+    // （allows 对 IP 字面量目标一律拒绝），属于静默失效的放行规则，启动即报错。
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Err(format!("allow_domains 条目不能是 IP 字面量: {raw:?}"));
+    }
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(format!("allow_domains 条目长度非法: {raw:?}"));
     }
     let lower = trimmed.to_ascii_lowercase();
+    // 单标签条目（如 "com"）等于放行整个顶级域，会把白名单架空；至少要求两个标签。
+    if !lower.contains('.') {
+        return Err(format!("allow_domains 条目至少需要两个标签（不接受顶级域/单标签）: {raw:?}"));
+    }
     for label in lower.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(format!("allow_domains 条目标签非法: {raw:?}"));
@@ -572,6 +585,32 @@ mod tests {
         // IP 字面量无论以何种形式出现都拒绝。
         assert!(!list.allows("127.0.0.1"));
         assert!(!list.allows("::1"));
+    }
+
+    #[test]
+    fn allowlist_rejects_ip_literal_and_single_label_entries() {
+        // IP 形态条目：永不生效的放行规则。
+        for ip_literal in ["127.0.0.1", "1.2.3.4", "192.168.1.5.", "::1", "2606:4700:4700::1111"] {
+            assert!(
+                DomainAllowlist::parse(&[ip_literal.to_string()]).is_err(),
+                "expected IP literal entry to be rejected: {ip_literal:?}"
+            );
+        }
+        // 单标签条目：等于放行整个顶级域。
+        for single in ["com", "cn", "localhost", "COM."] {
+            assert!(
+                DomainAllowlist::parse(&[single.to_string()]).is_err(),
+                "expected single-label entry to be rejected: {single:?}"
+            );
+        }
+        // 合法对照：多标签域名仍被接受，且匹配语义不变。
+        let list = DomainAllowlist::parse(&["Example.COM".into(), "a-b.example.org.".into()]).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.allows("example.com"));
+        assert!(list.allows("sub.example.org"));
+        assert!(!list.allows("example.org"));
+        assert!(!list.allows("notexample.com"));
+        assert!(!list.allows("127.0.0.1"));
     }
 
     #[test]

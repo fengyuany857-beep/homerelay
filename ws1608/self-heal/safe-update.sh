@@ -103,21 +103,30 @@ rollback() {
   echo "[safe-update] 验证失败，正在自动回滚..." >&2
   (( BACKUP_BIN )) && atomic_install "${BIN_DEST}.bak" "${BIN_DEST}" 0755
   (( BACKUP_CFG )) && atomic_install "${CFG_DEST}.bak" "${CFG_DEST}" 0644
-  if systemctl restart "${UNIT}"; then
-    sleep 3
-    if verify_healthy; then
-      echo "[safe-update] 已回滚并验证健康" >&2
-    else
-      echo "[safe-update] 已回滚但健康验证未通过，请经救援 SSH 人工检查" >&2
-    fi
-  else
+  # 返回 0 = 已回滚且健康验证通过；1 = 重启失败或回滚后仍未通过。
+  if ! systemctl restart "${UNIT}"; then
     echo "[safe-update] 回滚后重启失败，请经救援 SSH 人工检查" >&2
+    return 1
   fi
+  sleep 3
+  if verify_healthy; then
+    echo "[safe-update] 已回滚并验证健康" >&2
+    return 0
+  fi
+  echo "[safe-update] 已回滚但健康验证未通过，请经救援 SSH 人工检查" >&2
+  return 1
 }
 
 cleanup() {
-  if (( ! COMMITTED )); then rollback; fi
-  rm -f "${TXN_FILE}"
+  # 未提交则回滚；只有回滚并验证健康后才清除事务记录。
+  # 回滚未确认有效时保留事务记录，供开机 ws1608-update-recover.service 或 --recover 兜底。
+  if (( COMMITTED )); then
+    rm -f "${TXN_FILE}"
+  elif rollback; then
+    rm -f "${TXN_FILE}"
+  else
+    echo "[safe-update] 已保留事务记录 ${TXN_FILE}，开机恢复或 --recover 将再次尝试" >&2
+  fi
   (( MAINT_CREATED )) && rm -f "${MAINT_FLAG}"
   return 0
 }

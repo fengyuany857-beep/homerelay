@@ -2,7 +2,7 @@
 
 HomeRelay 是为 Xunlei OneCloud WS1608（Amlogic S805 / ARMv7-A / 1 GB RAM）与 Linux x86_64 云主机设计的极简个人反向隧道 SOCKS5 代理。
 
-> **当前状态提示（候选最终修订）**：源码/测试修订 `29a4220`（HR-OPT-01/02/03 全部修复与回归测试）、打包修订见本发布提交（短哈希见发布包文件名 `HomeRelay-<hash>-opt.zip` 与 `state/PROGRESS.md`）。G1（81 项原生功能/安全/回归测试全绿）与 G2（双架构静态 musl 交叉编译制品与严格 ELF 校验）在本轮最终门禁中均通过（`scripts/build-and-verify.sh` 退出码 0）；`dist/` 已包含由本修订重新构建并验证的双架构静态二进制、配置样例、systemd unit、协议/测试文档与 `SHA256SUMS`。**G3（WS1608 实机 RSS/LED/48 小时浸泡）与 G4（真实住宅宽带出口）仍为 PENDING**，待实机与真实网络环境验证。`TEST-REPORT.md` 中的运行指标与基准数据来自 x86_64 musl 本机回环实测，**非 WS1608 实机数据**；ARM QEMU 冒烟因构建机缺少 `qemu-arm`/`qemu-arm-static` 已明确标记 `SKIPPED`。详见 `TEST-REPORT.md` 与随包提供的 `validation/BENCH-RESULTS.md`；发布验收最终报告见工作区 `state/FINAL-REPORT.md`。
+> **当前状态提示（0.1.4 修复版，基线 `2c2faf8` 之上，未重建）**：本修订在 0.1.3 Beta（基线 `2c2faf8`）之上修复深度审查发现的五项问题（域名白名单条目校验、超时参数上限、版本号、`safe-update.sh` 回滚后保留事务记录、文档与测试报告对齐），并首次把 0.1.3 新增的出口防污染三项（域名白名单、连接/字节限速、IP 信誉自查脚本，默认全关）写入本指南与 `PROTOCOL.md`。**本轮修复环境没有 Rust 工具链：`cargo fmt --check`、`clippy`、`cargo test` 与双架构重建均为 NOT_RUN；`dist/` 下两个二进制仍是 0.1.3 构建产物，未包含 0.1.4 源码修复，`homerelay --version` 仍输出 `0.1.0`。** 需在具备工具链的机器上运行 `bash scripts/build-and-verify.sh` 重建并重新生成 `SHA256SUMS` 后才能用于 G3。G1/G2 的历史结论（0.1.3 基线：97 项测试、双静态二进制 ELF 校验）不代表本修订已验证。G3（WS1608 实机）与 G4（真实住宅宽带出口）仍为 PENDING。
 
 ## 1. `dist/` 交付清单
 
@@ -15,7 +15,7 @@ HomeRelay 是为 Xunlei OneCloud WS1608（Amlogic S805 / ARMv7-A / 1 GB RAM）�
 | `homerelay-server.service` | 服务端 systemd unit，执行 `/usr/local/bin/homerelay server --config /etc/homerelay/server.toml` |
 | `homerelay-client.service` | 家庭端 systemd unit，执行 `/usr/local/bin/homerelay client --config /etc/homerelay/client.toml` |
 | `PROTOCOL.md` | 线协议与安全设计规范（已与当前实现核对一致） |
-| `TEST-REPORT.md` | HR-01..05 验证、测试、制品与门禁状态报告 |
+| `TEST-REPORT.md` | HR-06 出口防污染与 0.1.4 修复的测试、制品与门禁状态报告（0.1.4 部分为 NOT_RUN） |
 | `README.md` | 本构建、部署与运维指南 |
 | `SHA256SUMS` | 上述除自身外 9 个打包文件的 SHA256 校验和（`sha256sum -c` 可逐项校验） |
 
@@ -35,7 +35,7 @@ bash scripts/build-and-verify.sh
 
 1. 检查 `rustc`/`cargo` 版本；两个 musl 目标已安装时直接复用（仅缺失时尝试 `rustup target add`）；
 2. 检查 `Cargo.lock` 存在且与 `Cargo.toml` 一致（`cargo metadata --locked`，缺失或不一致时拒绝继续）；
-3. 执行 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked --target x86_64-unknown-linux-musl`（本轮 81 passed, 0 failed）；
+3. 执行 `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 `cargo test --locked --target x86_64-unknown-linux-musl`（0.1.3 基线 97 passed, 0 failed；0.1.4 修订 NOT_RUN）；
 4. 对两个目标执行 `cargo tree --locked` 依赖审计（ARMv7 92 个、x86_64 musl 94 个唯一 crate），出现 `openssl-sys`/`ring`/`aws-lc-rs`/`cc` 等原生构建依赖即失败；
 5. 以 `--release --locked` 构建两个目标，并将制品复制到 `dist/homerelay-linux-armv7-musl` 与 `dist/homerelay-linux-x86_64-musl`；
 6. 使用 `python3 scripts/validate-elf.py` 逐项校验 ELF32/EABI5/hard-float/静态、ELF64 静态、无 `PT_INTERP`、无 `DT_NEEDED`，并输出字节数与 SHA256；
@@ -43,12 +43,12 @@ bash scripts/build-and-verify.sh
 8. 执行 `scripts/measure-profiles.sh`，构建 x86_64 musl debug/release 双 profile 并做回环本机实测（仅作宿主参考，非 WS1608 实机数据）；
 9. 在 `dist/` 内生成覆盖全部打包文件的 `SHA256SUMS`（双二进制、配置、service、README、PROTOCOL、TEST-REPORT）。
 
-本轮最终制品（源码修订 `29a4220`，工具链 1.100.1，`CARGO_NET_OFFLINE=true`）：
+`dist/` 当前制品（**0.1.3 构建，源码修订 `d361338`，尚未按 0.1.4 源码重建**；工具链 1.100.1，`CARGO_NET_OFFLINE=true`）：
 
 | 制品 | 字节数 | SHA256 |
 | --- | ---: | --- |
-| `dist/homerelay-linux-armv7-musl` | 1,412,476 | `a586b308f8cd29e7f4afdd90c54a7d55f8591cbf69c454f536d51a08d6272dd7` |
-| `dist/homerelay-linux-x86_64-musl` | 1,746,216 | `d15026b50e7eddd45ca728adb250d322251263a6555e52c7c0a9db110cdd4514` |
+| `dist/homerelay-linux-armv7-musl` | 1,427,788 | `b3ed1003f9cd9b8308a1ef79e32ec5b3d6599c40f1407444707a50714438ac96` |
+| `dist/homerelay-linux-x86_64-musl` | 1,762,440 | `45e24e4b4715e592ce6a983a178c07145d4327507526aacdd55f7091242a3277` |
 
 构建完成后可在 `dist/` 内复核校验和：
 
@@ -181,6 +181,17 @@ export ALL_PROXY=socks5h://127.0.0.1:1080
 - **Firefox**：网络设置 -> 手动代理 -> SOCKS 主机 `127.0.0.1`、端口 `1080`、选择 `SOCKS v5` -> 勾选“使用 SOCKS v5 时代理 DNS 查询”。建议关闭 DoH 防止绕过。
 - **Chromium**：启动参数 `--proxy-server="socks5://127.0.0.1:1080" --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`。
 
+## 8.1 出口防污染（0.1.3 起，默认全关）
+
+家庭端 `client.toml` 的三项配置用于降低住宅出口 IP 被借道流量污染信誉的风险，默认均为关闭，升级后既有行为不变。
+
+- **域名白名单 `allow_domains = []`**：非空时只允许匹配的目标域名出站，判定在家庭端 DNS 解析之前执行。条目 `example.com` 匹配 `example.com` 及任意子域，不匹配 `evil-example.com` 或 `example.com.evil.com`；大小写不敏感，尾随点规范化。白名单启用后 IP 字面量目标一律拒绝。条目校验在启动时进行：空串、通配符 `*`、空白/非法字符、空标签、**IP 字面量形态（如 `"192.168.1.5"`）与单标签条目（如 `"com"`）** 均报错，条目至少需要两个标签。
+- **连接速率 `max_new_connections_per_minute = 0`**：令牌桶，补充速率 `N/60` 个/秒、桶容量 `N`，即“速率加突发”——任意 60 秒内放行数可超过 `N`（最多约 `2N`），长期平均收敛到 `N`/分钟。超限立即返回 SOCKS5 失败应答，不排队。
+- **字节速率 `max_bytes_per_second = 0`**：上下行共享一个令牌桶，补充速率 `N` 字节/秒、桶容量 `N` 字节（约 1 秒额度的突发）。按**明文负载字节**计，不含 Noise/yamux/TCP 协议开销，实际线速略高于设定值。
+- **IP 信誉自查 `scripts/check-ip-reputation.sh [IPv4]`**：手工工具，查询 Spamhaus ZEN 与 Barracuda。退出码 `0` 未命中、`1` 命中、`2` 用法/工具错误、`3` 查询失败。不在任何自动路径上被调用，需自行联网执行。
+- **超时参数范围**：所有 `*_secs` 参数取值 `1..=86400`，越界启动报错。
+- **同一 PSK 只跑一个客户端**：服务端只保留一个已确认会话，新客户端完成握手会立刻取消旧会话及其上的业务连接。
+
 ## 9. 已知局限性
 
 1. **仅支持 TCP**：不支持 SOCKS5 `UDP ASSOCIATE`、`BIND`、QUIC/HTTP3 或透明路由。
@@ -188,6 +199,8 @@ export ALL_PROXY=socks5h://127.0.0.1:1080
 3. **单 TCP 队头阻塞**：所有子流复用单条 TCP 隧道，丢包高时相互影响。
 4. **家庭上行带宽**：实际吞吐受中国电信家宽上行与 S805 无硬件 AES 加速的软加密 CPU 上限影响。
 5. **非透明连接迁移**：隧道断开时已有 TCP 流会中断，重连后仅新请求自动恢复。
+6. **限速为令牌桶语义**：不是严格的滑动窗口上限，存在有界突发；字节限速按明文计。
+7. **`dist/` 二进制未按 0.1.4 重建**：本修订只含源码与文档改动，重建前不要用 `dist/` 二进制验证 0.1.4 修复。
 
 ## 10. 48 小时 WS1608 可靠性浸泡测试方案（G3 待执行）
 

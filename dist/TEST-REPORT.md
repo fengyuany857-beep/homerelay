@@ -1,11 +1,17 @@
-# HomeRelay HR-06 出口防污染验证与测试报告
+# HomeRelay 测试与验证报告
 
-- 报告生成日期：2026-12-23（UTC）
-- 代码基线：`17f17a7b621f8151c47a470e744880d8715eac5d`（本仓库当前基线）
-- 本轮实现：域名白名单、连接/字节令牌桶限速、DNSBL 信誉自查脚本
-- 工具链：`rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`
-- 依赖：未修改 `Cargo.toml` 依赖集合；`Cargo.lock` SHA256 `4a21bb0ce37979954c70910bbf6ebd9c7336201e1a39a4d7bd494a3e846098c6`（未变）
-- 声明：以下测试、构建、ELF 校验与哈希均在本工作区实际执行；未伪造数据，未声称未执行的验证。
+> **本报告含两段性质不同的内容，请分别对待：**
+> - **第 1–5 节：0.1.3（HR-06）实测记录**，由 HR-06 实现方在基线 `2c2faf8` 的源码上执行，本轮未复跑。
+> - **第 6–8 节：0.1.4 修复版（基线 `2c2faf8` 之上）**——本轮修复环境**没有 Rust 工具链**，构建、测试、制品重建**全部 NOT_RUN**，只做了源码级计数核对。`dist/` 二进制未更新。
+
+---
+
+## 0. 基线说明（0.1.4 更正）
+
+| 段 | 构建基线 | 说明 |
+| --- | --- | --- |
+| 0.1.3 二进制与第 1–5 节实测 | `d361338`（HR-06 功能提交），文档提交 `2c2faf8` | 原报告此处写 `17f17a7`，系上一版文档提交、早于 HR-06 代码，已更正 |
+| 0.1.4 源码修复 | 基线 `2c2faf8` 之上的未提交工作区改动 | 集成提交由 Muse 验收时确定；本段无任何实测 |
 
 ## 1. 功能实现位置
 
@@ -102,19 +108,77 @@ OK dist/homerelay-linux-armv7-musl: ELF32 LSB EM_ARM(40) type=2 flags=0x05000400
 OK dist/homerelay-linux-x86_64-musl: ELF64 LSB EM_X86_64(62) type=3 flags=0x00000000 PT_INTERP=no PT_DYNAMIC=yes DT_NEEDED=0 STATIC=yes size=1762440
 ```
 
-`dist/SHA256SUMS` 已按本次 `dist/` 全部 9 个受管文件重新生成并以 `sha256sum -c` 校验。
+`dist/SHA256SUMS` 在 0.1.3 出包时按当时 `dist/` 全部 9 个受管文件生成并校验通过。**0.1.4 修订后 `client.toml`、`README.md`、`PROTOCOL.md`、`TEST-REPORT.md` 四个文件已变，校验和不再匹配，待重建时重新生成**（见第 8 节）。
 
-## 5. 默认行为与兼容性
+## 5. 默认行为与兼容性（0.1.3，仍适用于 0.1.4）
 
 - `allow_domains = []`：白名单不启用，现有私网拒绝策略、DNS 解析与 IP 直连行为完全不变。
 - `max_new_connections_per_minute = 0`：不限制新业务连接速率。
 - `max_bytes_per_second = 0`：不限制 relay 字节速率。
-- 协议格式、认证、既有私网拒绝策略与 `ws1608/` 均未修改；未新增依赖。
+- 协议格式、认证与既有私网拒绝策略未修改；0.1.3 未新增依赖。
+- 0.1.4 的行为变化只有两处，均为“原先被静默接受、现在启动报错”的配置：白名单条目为 IP 字面量或单标签；任一 `*_secs` 参数为 `0` 或大于 `86400`。样例配置的默认值均在合法范围内。
 
-## 6. 未验证项 / 限制
+## 6. 0.1.4 修复内容（源码与文档）
+
+| 项 | 位置 | 做法 |
+| --- | --- | --- |
+| M1 白名单条目校验 | `src/policy.rs` `validate_domain_entry` | 拒绝 `parse::<IpAddr>()` 成功的条目；要求至少两个标签 |
+| M2 超时参数上限 | `src/config.rs` `validate_common` 与两端 `validate` | 心跳/握手三参数及 `dns/connect/socks5/stream_open` 均须 `1..=86400` |
+| M4 版本号 | `Cargo.toml` | `0.1.0` → `0.1.4` |
+| M5 回滚保留事务记录 | `ws1608/self-heal/safe-update.sh` | `rollback` 返回验证结果，`cleanup` 仅在回滚验证健康后清除事务记录 |
+| 文档对齐 | `README.md`、`dist/README.md`、`dist/PROTOCOL.md`、`dist/client.toml` | 同步 0.1.3 三项配置；限速改为“速率加突发、按明文计”；写明同一 PSK 只跑一个客户端 |
+
+## 7. 0.1.4 测试与构建：NOT_RUN
+
+修复环境实查结果：`which cargo rustc rustup` 均无输出，`~/.cargo`、`~/.rustup` 不存在。
+
+| 步骤 | 状态 |
+| --- | --- |
+| `cargo fmt --check` | NOT_RUN |
+| `cargo clippy --all-targets --locked -- -D warnings` | NOT_RUN |
+| `cargo test --locked` | NOT_RUN |
+| `cargo test --locked --target x86_64-unknown-linux-musl` | NOT_RUN |
+| 双 musl release 重建 | NOT_RUN |
+| `python3 scripts/validate-elf.py`（对现有二进制） | 已执行，OK（但校验对象是 0.1.3 二进制） |
+| `bash -n ws1608/self-heal/safe-update.sh` | 已执行，通过 |
+| `safe-update.sh` 回滚行为 | NOT_RUN（无 systemd 环境；`bash -n` 只验证语法） |
+| `homerelay --version` 输出 `0.1.4` | NOT_RUN（未重建，现有二进制输出 `0.1.0`） |
+
+### 测试计数（源码注解计数，非执行结果）
+
+新增测试 3 项，注解总数 97 → **100**（未执行）：
+
+| 文件 | 0.1.3 计数 | 0.1.4 计数 | 变化 |
+| --- | ---: | ---: | --- |
+| `src/config.rs` | 4 | 6 | +2（`timeout_params_out_of_range_rejected`、`server_timeout_params_out_of_range_rejected`） |
+| `src/policy.rs` | 7 | 8 | +1（`allowlist_rejects_ip_literal_and_single_label_entries`） |
+| 其余单元测试 | 14 | 14 | 0 |
+| lib 合计 | 25 | 27 | +2 |
+| `tests/hr02_reliability.rs` | 10 | 10 | 0 |
+| `tests/hr03_security.rs` | 27 | 27 | 0 |
+| `tests/hr06_egress_guard.rs` | 4 | 4 | 0 |
+| `tests/hr_opt_02_framing.rs` | 8 | 8 | 0 |
+| `tests/hr_opt_03_relay.rs` | 17 | 17 | 0 |
+| `tests/integration.rs` | 6 | 6 | 0 |
+| **合计** | **97** | **100** | **+3** |
+
+## 8. 0.1.4 制品状态
+
+`dist/` 两个二进制**未重建**，仍是 0.1.3 构建产物，不包含 0.1.4 源码修复：
+
+| 制品 | 字节数 | SHA256（0.1.3，待重建） |
+| --- | ---: | --- |
+| `dist/homerelay-linux-armv7-musl` | 1,427,788 | `b3ed1003f9cd9b8308a1ef79e32ec5b3d6599c40f1407444707a50714438ac96` |
+| `dist/homerelay-linux-x86_64-musl` | 1,762,440 | `45e24e4b4715e592ce6a983a178c07145d4327507526aacdd55f7091242a3277` |
+
+`dist/SHA256SUMS` 未重新生成：本轮修改了 `dist/client.toml`、`dist/README.md`、`dist/PROTOCOL.md`、`dist/TEST-REPORT.md`，这四个文件的校验和已不匹配；重建时应由 `scripts/build-and-verify.sh` 一并重算。
+
+**重建前必须处理**：`Cargo.toml` 的 `version` 已改为 `0.1.4`，但 `Cargo.lock` 中 `homerelay` 包的版本仍是 `0.1.0`，`--locked` 构建会因锁文件与清单不一致而失败。重建时需先 `cargo update -p homerelay --offline`（或等价地只改锁文件里该包的 `version` 行）再构建。
+
+## 9. 未验证项 / 限制（承 0.1.3，0.1.4 部分见第 7–8 节）
 
 - QEMU ARM 用户态冒烟：**SKIPPED**（环境未找到 `qemu-arm`/`qemu-arm-static`），未执行 ARM 仿真，不冒充通过。
 - ARMv7 实机（WS1608）运行、性能与 48 小时浸泡：未执行（无实机访问权限）。
 - 真实住宅宽带出口与真实公网 DNSBL 连通性验证：未在本环境执行；脚本行为通过受控假 DNS 应答验证。
 - `scripts/check-ip-reputation.sh` 的 DNSBL 查询仅支持 IPv4 出口；IPv6 输入会明确报错退出 2。
-- 未对 `ws1608/` 目录做任何改动。
+- 0.1.3 未对 `ws1608/` 目录做改动；0.1.4 只改了 `ws1608/self-heal/safe-update.sh` 的回滚清理逻辑，`bash -n` 通过，行为未在真实 systemd 环境执行。
